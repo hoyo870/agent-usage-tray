@@ -6,6 +6,9 @@ contextBridge.exposeInMainWorld('usageMini', {
   onLanguage: callback => {
     ipcRenderer.on('usage-mini:language', (_event, language) => callback(language));
   },
+  onChristmasTheme: callback => {
+    ipcRenderer.on('usage-mini:christmas-theme', (_event, theme) => callback(theme));
+  },
   dashboard: () => ipcRenderer.send('usage-mini:dashboard'),
   openAgent: provider => ipcRenderer.invoke('usage-mini:open-agent', provider),
   onPending: callback => {

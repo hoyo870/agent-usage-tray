@@ -24,6 +24,34 @@ main {
   padding: 12px;
 }
 
+main[data-christmas="true"] {
+  isolation: isolate;
+  min-height: 100dvh;
+}
+
+#christmas-snow {
+  position: absolute;
+  z-index: -1;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  image-rendering: pixelated;
+}
+
+main[data-christmas="true"] .agent-card {
+  background-color: #1d2630b8;
+}
+
+main[data-christmas="true"] #agents li[data-activity="working"] .agent-card {
+  background-color: #1e2b34bf;
+}
+
+main[data-christmas="true"] .agent-card:hover,
+main[data-christmas="true"] #agents li[data-activity="working"] .agent-card:hover {
+  background-color: #283542df;
+}
+
 header {
   display: flex;
   align-items: center;

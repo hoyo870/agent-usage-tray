@@ -42,6 +42,9 @@ const resetFormats = Object.fromEntries(Object.keys(copy).map(locale => [
   }),
 ]));
 const settings = new URLSearchParams(location.hash.slice(1));
+const christmasThemes = ['auto', 'on', 'off'];
+const savedChristmasTheme = settings.get('christmas');
+let christmasTheme = christmasThemes.includes(savedChristmasTheme) ? savedChristmasTheme : 'auto';
 const savedLanguage = settings.get('lang');
 let language = savedLanguage === 'ko' || savedLanguage === 'en'
   ? savedLanguage : (navigator.language.toLowerCase().startsWith('ko') ? 'ko' : 'en');
@@ -55,6 +58,7 @@ let launchMessageTimer;
 let quotaResetNotice;
 let quotaResetTimer;
 const main = document.querySelector('main');
+const setChristmasSnow = createChristmasSnow(document.querySelector('#christmas-snow'));
 const heading = document.querySelector('h1');
 const list = document.querySelector('#agents');
 const template = document.querySelector('#agent');
@@ -71,8 +75,6 @@ const resetHeading = document.querySelector('#quota-reset-heading');
 const resetList = document.querySelector('#quota-reset-list');
 const resetDismiss = document.querySelector('#quota-reset-dismiss');
 const rows = {};
-const nativeDots = CSS.supports('text-overflow', '"..."');
-const graphemes = nativeDots ? null : new Intl.Segmenter();
 
 for (const [key, name] of Object.entries(names)) {
   const row = template.content.firstElementChild.cloneNode(true);
@@ -99,24 +101,9 @@ function labelControl(control, label) {
 }
 
 function renderTaskTitle(element, content) {
-  const width = graphemes ? element.clientWidth : 0;
-  if (element.title === content && element.dataset.fitWidth === String(width)) return;
+  if (element.title === content && element.textContent === content) return;
   element.title = content;
-  element.dataset.fitWidth = width;
   element.textContent = content;
-  if (!graphemes || !width || element.scrollWidth <= width) return;
-
-  const parts = Array.from(graphemes.segment(content), part => part.segment);
-  const truncated = length => `${parts.slice(0, length).join('').trimEnd()}...`;
-  let low = 0;
-  let high = parts.length - 1;
-  while (low < high) {
-    const middle = Math.ceil((low + high) / 2);
-    element.textContent = truncated(middle);
-    if (element.scrollWidth <= width) low = middle;
-    else high = middle - 1;
-  }
-  element.textContent = truncated(low);
 }
 
 async function openAgent(key, card) {
@@ -191,7 +178,16 @@ function renderRabbit(text) {
   labelControl(mascot, rabbitTarget
     ? `${names[rabbitTarget]} · ${action} · ${text.open(names[rabbitTarget])}`
     : `${text.rabbit} · ${text.states.idle}`);
-  setRabbitState(state);
+  const allIdle = providers.every(key => activity[key]?.state === 'idle');
+  const anyInstalled = providers.some(key => {
+    const status = snapshot?.usage[key]?.status;
+    return status && status !== 'missing';
+  });
+  setRabbitState(state, main.dataset.christmas === 'true' && state === 'idle' && allIdle && anyInstalled);
+}
+
+function christmasEnabled(theme, now = new Date()) {
+  return theme === 'on' || (theme === 'auto' && now.getMonth() === 11 && now.getDate() <= 25);
 }
 
 function chargeTime(seconds) {
@@ -219,6 +215,9 @@ function renderCharge(text) {
 
 function render() {
   const text = copy[language];
+  const christmas = christmasEnabled(christmasTheme);
+  main.dataset.christmas = christmas;
+  setChristmasSnow(christmas, compact);
   let active = 0;
   for (const [key, row] of Object.entries(rows)) {
     const unread = pending.has(key);
@@ -318,6 +317,11 @@ window.usageMini?.onLanguage(next => {
   if (next !== 'ko' && next !== 'en') return;
   language = next;
   renderLayout();
+});
+window.usageMini?.onChristmasTheme?.(next => {
+  if (!christmasThemes.includes(next)) return;
+  christmasTheme = next;
+  render();
 });
 densityButton.addEventListener('click', () => {
   compact = !compact;

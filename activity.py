@@ -101,7 +101,10 @@ def session_activity(path, provider, titles):
                 if text:
                     prompt, state_change = text, "working"
             elif kind == "assistant":
-                state_change = "done" if message.get("stop_reason") == "end_turn" else "working"
+                if row.get("isApiErrorMessage") is True:
+                    state_change = "idle"
+                else:
+                    state_change = "done" if message.get("stop_reason") == "end_turn" else "working"
 
         at = epoch(row.get("timestamp"))
         if state_change and at >= changed:
@@ -110,6 +113,8 @@ def session_activity(path, provider, titles):
             changed = max(changed, at)
     if state is None:
         return None
+    if provider == "claude" and state == "idle":
+        return {"state": state, "title": "", "at": changed}
     folder_label = Path(folder).name if isinstance(folder, str) else ""
     return {"state": state, "title": title or prompt or folder_label, "at": changed}
 
@@ -204,7 +209,7 @@ def agy_process_starts():
     return result
 
 
-def read_claude_active(sessions):
+def read_claude_active(sessions, now):
     if os.name != "nt":
         return {}
     states = {"working": "working", "running": "working", "busy": "working", "waiting": "waiting"}
@@ -228,6 +233,9 @@ def read_claude_active(sessions):
             at = int(record.get("statusUpdatedAt") or record.get("updatedAt") or 0) / 1000
         except (OSError, TypeError, ValueError):
             continue
+        # An open terminal can keep its last input-waiting state indefinitely.
+        if state == "waiting" and at < now - LOOK_BACK:
+            continue
         title = line_title(record.get("name"))
         cwd = record.get("cwd")
         if not title and isinstance(cwd, str):
@@ -249,31 +257,43 @@ def pick_activity(entries, now):
 
 
 class ActivityReader:
-    def __init__(self, home=None):
+    def __init__(self, home=None, session_scanner=None):
         home = Path.home() if home is None else home
         self.sources = session_sources(home)
         self.agy_dbs = agy_databases(home)
+        self.session_scanner = session_scanner
         self.lock = Lock()
         self.last_scan = 0
         self.data = {}
         self.session_files = {}
         self.codex_titles = {}
+        self.codex_index_version = None
+
+    def cached_codex_titles(self, index_path):
+        try:
+            info = index_path.stat()
+            version = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+        except OSError:
+            self.codex_index_version = None
+            return {}
+        if version == self.codex_index_version:
+            return self.codex_titles
+        self.codex_index_version = version
+        return thread_titles(index_path)
 
     def transcript_activity(self, provider, root, pattern, active):
         titles = {}
         previous = self.session_files.get(provider, {})
         if provider == "codex":
-            titles = thread_titles(root.parent / "session_index.jsonl")
+            titles = self.cached_codex_titles(root.parent / "session_index.jsonl")
             if titles != self.codex_titles:
                 previous = {}
             self.codex_titles = titles
         current = {}
-        for path in root.glob(pattern):
+        scanned = self.session_scanner(provider) if self.session_scanner else None
+        candidates = scanned if scanned is not None else root.glob(pattern)
+        for path in candidates:
             cached = previous.get(path)
-            if path.stem in active:
-                if cached:
-                    current[path] = cached
-                continue
             try:
                 info = path.stat()
                 # Windows can leave mtime unchanged while an open transcript grows.
@@ -285,7 +305,14 @@ class ActivityReader:
                 if cached:
                     current[path] = cached
         self.session_files[provider] = current
-        return [entry for path, (_, entry) in current.items() if path.stem not in active]
+        entries = dict(active)
+        for path, (_, entry) in current.items():
+            live = active.get(path.stem)
+            if live is None:
+                entries[path] = entry
+            elif entry and entry["state"] == "idle" and entry["at"] >= live["at"]:
+                entries[path.stem] = entry
+        return entries.values()
 
     def snapshot(self):
         with self.lock:
@@ -294,9 +321,8 @@ class ActivityReader:
                 return self.data
             output = {}
             for provider, (root, pattern) in self.sources.items():
-                active = read_claude_active(root.parent / "sessions") if provider == "claude" else {}
+                active = read_claude_active(root.parent / "sessions", now) if provider == "claude" else {}
                 rows = self.transcript_activity(provider, root, pattern, active)
-                rows.extend(active.values())
                 output[provider] = pick_activity(rows, now)
             output["agy"] = pick_activity(read_agy(self.agy_dbs, now - LOOK_BACK), now)
             self.data, self.last_scan = output, now

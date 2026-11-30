@@ -25,6 +25,7 @@ function createPixelRabbit(canvas) {
   const context = canvas.getContext('2d');
   const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
   let state;
+  let santa = false;
   let since = 0;
   let cycle = 0;
   let painted;
@@ -71,6 +72,17 @@ function createPixelRabbit(canvas) {
     box(shadow, 6, 17, 4, 2);
     box(shadow, 12, 17, 4, 2);
 
+    if (santa) {
+      box(ink, 9, 7, 11, 3);
+      box('#c84352', 10, 6, 8, 2);
+      box('#e45d60', 11, 4, 7, 2);
+      box('#f07573', 13, 2, 5, 2);
+      box('#e45d60', 17, 3, 3, 2);
+      box('#fff7ed', 10, 8, 9, 1);
+      box('#b9d2e1', 11, 9, 7, 1);
+      box('#fff7ed', 19, 4, 2, 2);
+    }
+
     if (working) {
       box(ink, 8, 15, 11, 5);
       box('#49606f', 9, 15, 9, 4);
@@ -102,33 +114,52 @@ function createPixelRabbit(canvas) {
     }
   }
 
+  let timer;
+
+  function clearSchedule() {
+    clearTimeout(timer);
+    timer = undefined;
+  }
+
   function update(elapsed) {
     const motion = rabbitMotion[state];
     let offset = motion.loop ? elapsed % cycle : elapsed;
     let frame = motion.frames.at(-1)[1];
+    let remaining = 0;
     for (const [duration, pose] of motion.frames) {
       if (offset < duration) {
         frame = pose;
+        remaining = duration - offset;
         break;
       }
       offset -= duration;
     }
-    if (frame === painted) return;
-    draw(frame);
-    painted = frame;
+    if (frame !== painted) {
+      draw(frame);
+      painted = frame;
+    }
+    clearSchedule();
+    if (!document.hidden && !reducedMotion.matches && remaining > 0) {
+      timer = setTimeout(() => {
+        if (state && !document.hidden && !reducedMotion.matches) {
+          update((performance.now() - since) * rabbitPlaybackRate);
+        }
+      }, Math.max(16, Math.ceil(remaining / rabbitPlaybackRate)));
+    }
   }
 
-  setInterval(() => {
-    if (state && !document.hidden && !reducedMotion.matches) {
-      update((performance.now() - since) * rabbitPlaybackRate);
-    }
-  }, 40);
+  document.addEventListener('visibilitychange', () => {
+    if (!state) return;
+    if (document.hidden) clearSchedule();
+    else update((performance.now() - since) * rabbitPlaybackRate);
+  });
   reducedMotion.addEventListener('change', () => {
     if (state) update(0);
   });
-  return next => {
-    if (next === state) return;
+  return (next, wearsHat = false) => {
+    if (next === state && wearsHat === santa) return;
     state = next;
+    santa = wearsHat;
     since = performance.now();
     cycle = rabbitMotion[state].frames.reduce((total, [duration]) => total + duration, 0);
     painted = undefined;

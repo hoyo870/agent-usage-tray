@@ -1,17 +1,16 @@
 #!/usr/bin/env python3
 """Codex·Claude Code·OpenCode(GitHub Copilot)·Antigravity의 사용량 한도를 한곳에 모은다.
 
-  python scripts/agent-usage/collect.py            # 수집해서 .mrmak/agent-usage/snapshot.json 갱신
-  python scripts/agent-usage/collect.py --print    # 결과를 화면에도 출력
+  python collector/collect.py            # 수집해서 snapshot.json 갱신
+  python collector/collect.py --print    # 결과를 화면에도 출력
 
 읽기 전용이다. 대화 내용은 읽지 않고 한도·토큰 메타데이터만 읽는다.
   - Codex: `codex app-server`에 JSON-RPC로 `account/rateLimits/read`를 묻는다(실시간). 실패하면 가장 최근 세션 기록의
     token_count 이벤트에서 마지막 값을 쓴다(마지막으로 Codex를 쓴 시각 기준이라 오래됐을 수 있다).
-  - Claude Code: 상태 줄 스크립트(claude-statusline.py)가 남긴 `.mrmak/agent-usage/claude-statusline.json`을 읽는다.
-    Claude Code 세션이 열려 있는 동안만 갱신되므로 `capturedAt`을 함께 보여 준다.
+  - Claude Code: 상태 줄 스크립트가 남긴 `claude-statusline.json`을 읽는다(설치된 경우).
   - OpenCode: `opencode stats`의 토큰 사용량. Copilot 프리미엄 요청의 남은 양은 이 PC에서 조회할 수 없다(GitHub 설정 페이지).
   - Antigravity: `agy -p /quota --output-format json`(모델을 부르지 않는 슬래시 명령, 토큰 0). 모델 묶음(Gemini·Claude/GPT·Gemini 4 Argon)마다
-    5시간·주간 남은 비율과 초기화 시각. `/credits`의 남은 AI 크레딧, 기본 모델(settings.json의 model)도 함께 적는다.
+    5시간·주간 남은 비율과 초기화 시각, 기본 모델(settings.json의 model)도 함께 적는다.
 """
 import argparse
 import glob
@@ -26,12 +25,22 @@ import time
 from pathlib import Path
 import stdio_utf8  # noqa: F401  (파이프 출력도 UTF-8)
 
-REPO = Path(__file__).resolve().parents[2]
-OUT_DIR = REPO / ".mrmak" / "agent-usage"
+OUT_DIR = Path(os.environ.get("AI_USAGE_DATA_DIR") or (Path.home() / ".cache" / "ai-usage-tray")).expanduser()
 SNAPSHOT = OUT_DIR / "snapshot.json"
 HISTORY = OUT_DIR / "history.jsonl"
 CLAUDE_FILE = OUT_DIR / "claude-statusline.json"
 NO_CONSOLE = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def resolve_executable(name, env=None):
+    search_path = (env or os.environ).get("PATH")
+    if os.name == "nt":
+        for candidate in (f"{name}.cmd", f"{name}.exe", name):
+            found = shutil.which(candidate, path=search_path)
+            if found:
+                return found
+        return None
+    return shutil.which(name, path=search_path)
 
 
 def now():
@@ -43,12 +52,18 @@ def window(used, minutes, resets_at):
 
 
 # ------------------------------------------------------------------ Codex
-def codex_live(timeout=20):
+def codex_live(timeout=20, env=None):
     """codex app-server에 stdio JSON-RPC로 연결해 한도만 읽는다."""
+    executable = resolve_executable("codex", env=env)
+    if not executable:
+        raise FileNotFoundError("Codex CLI")
+    command = [executable, "app-server", "--listen", "stdio://"]
+    if os.name == "nt" and executable.lower().endswith((".cmd", ".bat")):
+        command = [os.environ.get("COMSPEC", "cmd.exe"), "/d", "/c", *command]
     proc = subprocess.Popen(
-        ["codex", "app-server", "--listen", "stdio://"],
+        command,
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        text=True, encoding="utf-8", shell=(os.name == "nt"),
+        text=True, encoding="utf-8", env=env, creationflags=NO_CONSOLE,
     )
     got = {}
 
@@ -83,12 +98,25 @@ def codex_live(timeout=20):
         return got[2]["result"]
     finally:
         try:
-            if os.name == "nt":  # shell=True라 cmd 래퍼만 죽지 않도록 프로세스 트리째 종료한다
-                subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True)
-            else:
-                proc.terminate()
+            if proc.stdin:
+                proc.stdin.close()
         except Exception:
             pass
+        try:
+            proc.terminate()
+            proc.wait(timeout=2)
+        except Exception:
+            if os.name == "nt" and proc.poll() is None:
+                try:
+                    subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                                   capture_output=True, creationflags=NO_CONSOLE, timeout=5)
+                except Exception:
+                    pass
+            elif proc.poll() is None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
 
 
 def codex_from_sessions():
@@ -132,11 +160,11 @@ def codex_legacy_windows(out):
         out[key] = next((row for row in out["limits"] if row["windowMinutes"] == minutes), None)
 
 
-def collect_codex(live=True):
+def collect_codex(live=True, env=None):
     out = {"tool": "Codex", "source": None, "error": None}
     if live:
         try:
-            res = codex_live()
+            res = codex_live(env=env)
             rl = res["rateLimits"]
             limits = codex_windows(rl, live=True)
             if not limits:
@@ -183,17 +211,26 @@ def collect_claude():
 
 
 # ------------------------------------------------------------------ OpenCode / Copilot
-def collect_opencode():
+def collect_opencode(env=None):
     out = {"tool": "OpenCode (GitHub Copilot)", "source": "opencode stats", "error": None, "models": [], "capturedAt": now()}
+    executable = resolve_executable("opencode", env=env)
+    if not executable:
+        out["error"] = "opencode CLI를 찾을 수 없음"
+        return out
+    prefix = [os.environ.get("COMSPEC", "cmd.exe"), "/d", "/c", executable] if (
+        os.name == "nt" and executable.lower().endswith((".cmd", ".bat"))
+    ) else [executable]
     try:
-        r = subprocess.run(["opencode", "stats", "--days", "30", "--models"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, shell=(os.name == "nt"))
+        r = subprocess.run([*prefix, "stats", "--days", "30", "--models"], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=30, env=env, creationflags=NO_CONSOLE)
         text = r.stdout
         out["raw"] = text.strip()[:1500]
         out["noUsage"] = "no model usage" in text.lower()
     except Exception as e:
         out["error"] = f"opencode stats 실패: {e}"
     try:
-        r = subprocess.run(["opencode", "models"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, shell=(os.name == "nt"))
+        r = subprocess.run([*prefix, "models"], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=30, env=env, creationflags=NO_CONSOLE)
         out["models"] = [m for m in r.stdout.split() if m.startswith("github-copilot/claude")]
     except Exception:
         pass
@@ -216,7 +253,7 @@ def agy_settings_path():
     return Path.home() / ".gemini" / "antigravity-cli" / "settings.json"
 
 
-def agy_command(slash, timeout=60):
+def agy_command(slash, timeout=60, env=None):
     """`agy -p /quota`처럼 슬래시 명령을 비대화식으로 돌린다. 모델을 부르지 않아 토큰을 쓰지 않는다(약 5초)."""
     try:
         settings = json.loads(agy_settings_path().read_text(encoding="utf-8"))
@@ -224,23 +261,25 @@ def agy_command(slash, timeout=60):
         settings = {}
     if not isinstance(settings, dict) or settings.get("disableSlashCommands", False) is not False:
         raise ValueError("Antigravity usage requires slash commands")
-    executable = shutil.which("agy.exe") if os.name == "nt" else "agy"
+    search_path = (env or os.environ).get("PATH")
+    executable = shutil.which("agy.exe", path=search_path) if os.name == "nt" else shutil.which("agy", path=search_path)
     if not executable:
         raise FileNotFoundError("Antigravity CLI (agy.exe)")
     # The Windows self-updater can open a terminal even during a headless query.
-    env = dict(os.environ, AGY_CLI_DISABLE_AUTO_UPDATE="true") if os.name == "nt" else None
+    base_env = env if env is not None else os.environ
+    run_env = dict(base_env, AGY_CLI_DISABLE_AUTO_UPDATE="true") if os.name == "nt" else (dict(base_env) if env is not None else None)
     r = subprocess.run([executable, "--disable-slash-commands=false", "-p", slash, "--output-format", "json"],
                        stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8",
-                       errors="replace", timeout=timeout, creationflags=NO_CONSOLE, env=env, check=True)
+                       errors="replace", timeout=timeout, creationflags=NO_CONSOLE, env=run_env, check=True)
     return json.loads(r.stdout)
 
 
-def collect_antigravity():
+def collect_antigravity(env=None, include_credits=False):
     """Antigravity CLI(agy)의 `/quota`: 모델 묶음마다 5시간·주간 한도의 남은 비율과 초기화 시각(실시간).
     five/week에는 기본 모델(Gemini 4 Argon)이 쓰는 한도를 넣는다: 5시간 = Gemini 묶음, 주간 = Gemini 묶음과 Argon 주간 중 더 많이 쓴 쪽."""
     out = {"tool": "Antigravity", "source": "agy /quota(실시간, 토큰 안 씀)", "error": None, "capturedAt": now(), "groups": []}
     try:
-        data = agy_command("/quota")["command"]["data"]
+        data = agy_command("/quota", env=env)["command"]["data"]
         for g in data.get("groups", []):
             row = {"name": g["name"], "label": AGY_GROUPS.get(g["name"], g["name"]), "five": None, "week": None}
             for b in g.get("buckets", []):
@@ -255,13 +294,14 @@ def collect_antigravity():
             out["week"] = max(weeks, key=lambda w: w["usedPercent"]) if weeks else None
     except Exception as e:
         out["error"] = f"agy /quota 실패: {e}"
-    try:
-        cr = agy_command("/credits")
-        text = cr.get("response", "")
-        m = re.search(r"Remaining credits\s+(\S+)", text)
-        out["credits"] = m.group(1) if m else None
-    except Exception:
-        pass
+    if include_credits:
+        try:
+            cr = agy_command("/credits", env=env)
+            text = cr.get("response", "")
+            m = re.search(r"Remaining credits\s+(\S+)", text)
+            out["credits"] = m.group(1) if m else None
+        except Exception:
+            pass
     try:
         settings = json.loads(agy_settings_path().read_text(encoding="utf-8"))
         out["model"] = settings.get("model")

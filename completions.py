@@ -69,7 +69,8 @@ def record_id(provider, record):
         payload = object_fields(record.get("payload"))
         if payload.get("type") == "task_complete":
             return payload.get("turn_id") or record.get("timestamp")
-    if provider == "claude" and record.get("type") == "assistant" and not record.get("isSidechain"):
+    if (provider == "claude" and record.get("type") == "assistant" and not record.get("isSidechain")
+            and record.get("isApiErrorMessage") is not True):
         message = object_fields(record.get("message"))
         if message.get("stop_reason") == "end_turn":
             return message.get("id") or record.get("uuid") or record.get("timestamp")
@@ -106,6 +107,9 @@ def transcript_start(source, size, cutoff):
     return 0
 
 
+MAX_NOTIFIED = 500
+
+
 class CompletionWatch:
     def __init__(self, home=None, started=None, checkpoint=None):
         home = Path.home() if home is None else home
@@ -113,9 +117,10 @@ class CompletionWatch:
         self.sessions = session_sources(home)
         self.agy_dbs = agy_databases(home)
         self.offsets = {}
-        self.notified = set()
+        self.notified = {}
         self.pending = {}
         self.agy_active = {}
+        self.scanned_paths = {}
         self.lock = Lock()
         self.checkpoint = checkpoint
         self.last_checkpoint = None
@@ -130,11 +135,14 @@ class CompletionWatch:
                 return
             offsets = {Path(path): (tuple(identity), offset) for path, identity, offset in state["offsets"]}
             active = {(session, source): turn for session, source, turn in state["agy_active"]}
-            notified = set(state["notified"])
+            notified_list = state["notified"]
+            if not isinstance(notified_list, list):
+                return
+            notified = dict.fromkeys(notified_list[-MAX_NOTIFIED:])
             pending = {row["id"]: row for row in state["pending"]}
             if any(type(offset) is not int or offset < -1 for _, offset in offsets.values()):
                 return
-            if any(not isinstance(event_id, str) for event_id in notified | pending.keys()):
+            if any(not isinstance(event_id, str) for event_id in set(notified) | set(pending)):
                 return
         except (OSError, ValueError, TypeError, KeyError):
             return
@@ -146,7 +154,7 @@ class CompletionWatch:
             return
         with self.lock:
             pending = list(self.pending.values())
-        state = json.dumps({"started": self.started, "notified": sorted(self.notified), "pending": pending,
+        state = json.dumps({"started": self.started, "notified": list(self.notified), "pending": pending,
                             "offsets": [(str(path), *position) for path, position in self.offsets.items()],
                             "agy_active": [(*key, turn) for key, turn in self.agy_active.items()]})
         if state != self.last_checkpoint:
@@ -155,16 +163,26 @@ class CompletionWatch:
             temporary.replace(self.checkpoint)
             self.last_checkpoint = state
 
+    def snapshot_paths(self, provider):
+        with self.lock:
+            cached = self.scanned_paths.get(provider)
+            return list(cached) if cached is not None else None
+
     def scan(self):
         before = self.agy_active.copy()
         completions = self.agy_completions()
         if completions or before != self.agy_active:
             self.save()
         paths = set()
+        by_provider = {}
         for provider, (root, pattern) in self.sessions.items():
-            for path in root.glob(pattern):
+            found = list(root.glob(pattern))
+            by_provider[provider] = found
+            for path in found:
                 paths.add(path)
                 self.session_completions(provider, path)
+        with self.lock:
+            self.scanned_paths = by_provider
         self.offsets = {path: position for path, position in self.offsets.items() if path in paths}
         self.save()
 
@@ -180,7 +198,9 @@ class CompletionWatch:
         event_id = sha256(json.dumps([str(part) for part in key]).encode("utf-8")).hexdigest()
         if event_id in self.notified:
             return False
-        self.notified.add(event_id)
+        self.notified[event_id] = None
+        while len(self.notified) > MAX_NOTIFIED:
+            self.notified.pop(next(iter(self.notified)))
         with self.lock:
             self.pending[event_id] = {"id": event_id, "provider": key[0]}
         return True

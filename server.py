@@ -19,9 +19,8 @@ import webbrowser
 
 
 ROOT = Path(__file__).resolve().parent
-WORKSPACE = ROOT.parent / "mr-mak-workspace"
-if not WORKSPACE.is_dir():
-    WORKSPACE = Path.home() / "GameDesignHarness" / "mr-mak-workspace"
+_WORKSPACE_ENV = os.environ.get("AI_USAGE_WORKSPACE", "").strip()
+WORKSPACE = Path(_WORKSPACE_ENV).expanduser() if _WORKSPACE_ENV else None
 CACHE = ROOT / "usage-cache.json"
 INITIAL_PATH = os.environ.get("PATH", "")
 HOST = "127.0.0.1"
@@ -43,6 +42,7 @@ STATIC = {
     "/mini.css": ("mini.css", "text/css; charset=utf-8"),
     "/mini.js": ("mini.js", "text/javascript; charset=utf-8"),
     "/mini-rabbit.js": ("mini-rabbit.js", "text/javascript; charset=utf-8"),
+    "/mini-snow.js": ("mini-snow.js", "text/javascript; charset=utf-8"),
     "/quota-resets.js": (TRAY_FILES / "quota-resets.js", "text/javascript; charset=utf-8"),
     "/mini-icon.png": (TRAY_FILES / "assets" / "app-icon.png", "image/png"),
 }
@@ -54,11 +54,9 @@ CLAUDE_ROW = re.compile(
 CLAUDE_MODEL = re.compile(r"^Current model: `([^`\r\n]+)`(?: \(effort: ([^()\r\n]+)\))?", re.MULTILINE)
 PROVIDER_ERRORS = (OSError, ValueError, subprocess.SubprocessError, KeyError, TypeError)
 
-# Import the quota readers from the sibling workspace without running their CLI.
+# Import the bundled quota readers without running their CLI.
 sys.dont_write_bytecode = True
 collector = ROOT / "collector"
-if not collector.is_dir():
-    collector = WORKSPACE / "scripts" / "agent-usage"
 sys.path.insert(0, str(collector))
 try:
     import collect as workspace_usage
@@ -66,8 +64,8 @@ except ImportError:
     workspace_usage = None
 finally:
     sys.path.pop(0)
-if workspace_usage:
-    workspace_usage.CLAUDE_FILE = WORKSPACE / ".mrmak" / "agent-usage" / "claude-statusline.json"
+if workspace_usage and WORKSPACE and WORKSPACE.is_dir():
+    workspace_usage.CLAUDE_FILE = WORKSPACE / "agent-usage" / "claude-statusline.json"
 
 
 class HiddenCollectorProcess:
@@ -103,17 +101,10 @@ def windows(data):
     return [row for row in (quota_window("5시간", data.get("five")), quota_window("7일", data.get("week"))) if row]
 
 
-def find_cli(key):
-    if os.name == "nt":
-        if key in ("claude", "codex"):
-            return shutil.which(f"{key}.cmd") or shutil.which(f"{key}.exe")
-        return shutil.which(f"{key}.exe")
-    return shutil.which(key)
-
-
-def sync_windows_cli_path():
+def build_cli_env():
+    env = dict(os.environ)
     if os.name != "nt":
-        return
+        return env
     import winreg
     paths = [INITIAL_PATH]
     for hive, name in (
@@ -125,18 +116,28 @@ def sync_windows_cli_path():
                 paths.append(os.path.expandvars(winreg.QueryValueEx(environment, "Path")[0]))
         except OSError:
             continue
-    os.environ["PATH"] = os.pathsep.join(paths)
+    env["PATH"] = os.pathsep.join(part for part in paths if part)
+    return env
 
 
-def claude_report(slash, options=()):
-    command = find_cli("claude")
+def find_cli(key, env=None):
+    search_path = (env or os.environ).get("PATH")
+    if os.name == "nt":
+        if key in ("claude", "codex"):
+            return shutil.which(f"{key}.cmd", path=search_path) or shutil.which(f"{key}.exe", path=search_path)
+        return shutil.which(f"{key}.exe", path=search_path)
+    return shutil.which(key, path=search_path)
+
+
+def claude_report(slash, options=(), env=None):
+    command = find_cli("claude", env=env)
     if not command:
         raise FileNotFoundError("Claude Code CLI")
     result = subprocess.run(
         [command, "--safe-mode", "--no-session-persistence", "--max-budget-usd", "0.000001",
          *options, "-p", slash, "--output-format", "json"],
         stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8",
-        errors="replace", timeout=25, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=True,
+        errors="replace", timeout=25, env=env, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=True,
     )
     payload = json.loads(result.stdout)
     if payload.get("is_error") or payload.get("num_turns") != 0 or payload.get("duration_api_ms") != 0:
@@ -144,10 +145,10 @@ def claude_report(slash, options=()):
     return payload["result"]
 
 
-def claude_live():
+def claude_live(env=None):
     main = {}
     by_model = []
-    for name, percent, reset in CLAUDE_ROW.findall(claude_report("/usage")):
+    for name, percent, reset in CLAUDE_ROW.findall(claude_report("/usage", env=env)):
         row = {"usedPercent": min(float(percent), 100), "resetText": reset}
         if name.lower() == "current session":
             main["five"] = dict(row, label="5시간")
@@ -163,7 +164,7 @@ def claude_live():
             "source": "Claude Code /usage"}
 
 
-def claude_selection(config):
+def claude_selection(config, env=None):
     options = []
     model = config.get("model")
     effort = config.get("effort")
@@ -171,7 +172,7 @@ def claude_selection(config):
         options.extend(["--model", model])
     if effort in ("low", "medium", "high", "xhigh", "max"):
         options.extend(["--effort", effort])
-    match = CLAUDE_MODEL.search(claude_report("/model", options))
+    match = CLAUDE_MODEL.search(claude_report("/model", options, env=env))
     if not match:
         raise ValueError("No Claude model and effort report")
     return {"config": config, "model": match.group(1), "effort": match.group(2)}
@@ -242,15 +243,15 @@ def has_usage(card):
     return bool(card and (card.get("windows") or card.get("groups")))
 
 
-def feed(key):
+def feed(key, env=None):
     if key == "claude":
-        return claude_live()
+        return claude_live(env=env)
     if not workspace_usage:
         raise FileNotFoundError("Workspace quota readers")
     if key == "codex":
-        data = workspace_usage.collect_codex()
+        data = workspace_usage.collect_codex(env=env)
         return codex_card(data, live=not data.get("error"))
-    data = workspace_usage.collect_antigravity()
+    data = workspace_usage.collect_antigravity(env=env, include_credits=False)
     if data.get("error"):
         raise ValueError("No Agy usage report")
     return agy_card(data, live=True)
@@ -339,7 +340,7 @@ def initial_snapshot(cache):
     selection = stored.get("claudeSelection")
     if not isinstance(selection, dict):
         selection = None
-    sibling = read_json(WORKSPACE / ".mrmak" / "agent-usage" / "snapshot.json")
+    sibling = read_json(WORKSPACE / "agent-usage" / "snapshot.json") if WORKSPACE and WORKSPACE.is_dir() else {}
     sibling = {key: value for key, value in sibling.items() if isinstance(value, dict)}
     claude = workspace_usage.collect_claude() if workspace_usage else sibling.get("claude", {})
     old = {
@@ -354,13 +355,14 @@ def initial_snapshot(cache):
 
 class UsageState:
     def __init__(self, cache):
-        sync_windows_cli_path()
         self.cache = cache
+        self.cli_env = build_cli_env()
         self.snapshot = initial_snapshot(cache)
         self.refresh_lock = Lock()
 
     def page_snapshot(self, snapshot=None):
         snapshot = self.snapshot if snapshot is None else snapshot
+        env = self.cli_env
         settings = configured_settings()
         selection = snapshot.get("claudeSelection")
         if selection and selection.get("config") == settings["claude"]:
@@ -368,7 +370,7 @@ class UsageState:
                 field: selection.get(field) or settings["claude"].get(field) for field in ("model", "effort")
             }
         providers = {
-            key: snapshot["providers"][key] if find_cli(key) else {"status": "missing", "windows": []}
+            key: snapshot["providers"][key] if find_cli(key, env=env) else {"status": "missing", "windows": []}
             for key in PROVIDERS
         }
         return {"checkedAt": snapshot["checkedAt"], "providers": providers, "settings": settings}
@@ -378,14 +380,15 @@ class UsageState:
             with self.refresh_lock:
                 return self.snapshot
         try:
-            sync_windows_cli_path()
+            env = build_cli_env()
+            self.cli_env = env
             previous = self.snapshot["providers"]
-            installed = [key for key in PROVIDERS if find_cli(key)]
+            installed = [key for key in PROVIDERS if find_cli(key, env=env)]
             updated = dict(previous)
             selection = self.snapshot.get("claudeSelection")
             with ThreadPoolExecutor(max_workers=len(PROVIDERS) + 1) as executor:
-                selection_future = executor.submit(claude_selection, configured_settings()["claude"]) if "claude" in installed else None
-                pending = {key: executor.submit(feed, key) for key in installed}
+                selection_future = executor.submit(claude_selection, configured_settings()["claude"], env) if "claude" in installed else None
+                pending = {key: executor.submit(feed, key, env) for key in installed}
                 for key, result in pending.items():
                     try:
                         card = result.result()
@@ -442,13 +445,24 @@ class DashboardHandler(BaseHTTPRequestHandler):
         supplied = self.headers.get("X-Usage-Tray-Token", "").encode("utf-8")
         return bool(self.server.tray_token and compare_digest(supplied, self.server.tray_token))
 
+    def usage_authorized(self):
+        if not self.server.tray_token:
+            return True
+        if self.tray_request():
+            return True
+        return (self.headers.get("X-Dashboard-Client") == "1"
+                and self.headers.get("Sec-Fetch-Site") == "same-origin")
+
     def do_GET(self):
         if not self.valid_host():
             self.send_error(403)
         elif self.path == "/api/health":
             self.send_json({"app": "agent-usage-dashboard"})
         elif self.path == "/api/usage":
-            self.send_json(self.server.usage.page_snapshot())
+            if not self.usage_authorized():
+                self.send_error(403)
+            else:
+                self.send_json(self.server.usage.page_snapshot())
         elif self.path in ("/api/completions", "/api/activity") and not self.tray_request():
             self.send_error(403)
         elif self.path == "/api/completions" and self.server.completions:
@@ -474,12 +488,33 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         origin = f"http://{HOST}:{self.server.server_port}"
-        if not self.valid_host() or self.headers.get("Origin", origin) != origin or self.headers.get("X-Dashboard-Refresh") != "1":
+        if not self.valid_host():
             self.send_error(403)
-        elif self.path != "/api/refresh":
-            self.send_error(404)
+        elif self.path == "/api/focus":
+            if not self.tray_request() or not self.server.open_agent:
+                self.send_error(403)
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if not 0 < length <= 1024:
+                    raise ValueError("Invalid body length")
+                payload = json.loads(self.rfile.read(length))
+                provider = payload.get("provider") if isinstance(payload, dict) else None
+                source = payload.get("source") if isinstance(payload, dict) else None
+                if provider not in PROVIDERS or (source is not None and type(source) is not int):
+                    raise ValueError("Invalid focus parameters")
+            except (ValueError, TypeError):
+                self.send_error(400)
+                return
+            self.send_json({"result": self.server.open_agent(provider, source)})
+        elif self.path == "/api/refresh":
+            same_origin = self.headers.get("Origin") == origin
+            if self.headers.get("X-Dashboard-Refresh") != "1" or not (self.tray_request() or same_origin):
+                self.send_error(403)
+            else:
+                self.send_json(self.server.usage.page_snapshot(self.server.usage.refresh()))
         else:
-            self.send_json(self.server.usage.page_snapshot(self.server.usage.refresh()))
+            self.send_error(404)
 
     def log_message(self, format, *args):
         pass
@@ -521,6 +556,7 @@ def main():
         server.tray_token = token if args.watch_parent else b""
         server.completions = None
         server.activity = None
+        server.open_agent = None
         if args.watch_parent and os.name == "nt" and workspace_usage:
             workspace_usage.subprocess = HiddenCollectorProcess()
         server.usage = UsageState(args.cache)
@@ -529,13 +565,14 @@ def main():
             sys.path.insert(0, str(ROOT))
             from completions import CompletionWatch
             from activity import ActivityReader
-            from desktop_agents import foreground_provider
+            from desktop_agents import foreground_provider, open_agent
             sys.path.pop(0)
             since = args.completion_since
             server.completions = CompletionWatch(started=cached_timestamp(since),
                                                  checkpoint=args.cache.with_name("completion-state.json"))
-            server.activity = ActivityReader()
+            server.activity = ActivityReader(session_scanner=server.completions.snapshot_paths)
             server.foreground = foreground_provider
+            server.open_agent = open_agent
             scans_stopped = Event()
             Thread(target=server.completions.run, args=(scans_stopped,), daemon=True).start()
             Thread(target=stop_when_parent_exits, args=(server,), daemon=True).start()

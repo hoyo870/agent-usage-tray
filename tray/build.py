@@ -24,7 +24,7 @@ ELECTRON = "45.5.0"
 PYTHON = "3.14.10"
 PYTHON_RELEASE = "20261124"
 NAME = "AI Usage Tray"
-APP_ID = "local.gamedesignharness.ai-usage-tray"
+APP_ID = "io.github.hoyo870.ai-usage-tray"
 APP_VERSION = json.loads((HERE / "package.json").read_text(encoding="utf-8"))["version"]
 
 TARGETS = {
@@ -195,7 +195,7 @@ def build(target, cache, output, collector, signer, resource_editor, installer, 
         dashboard = resources / "dashboard"
         dashboard.mkdir()
         for name in ("server.py", "completions.py", "activity.py", "desktop_agents.py", "index.html", "style.css", "app.js",
-                     "mini.html", "mini.css", "mini.js", "mini-rabbit.js"):
+                     "mini.html", "mini.css", "mini.js", "mini-rabbit.js", "mini-snow.js"):
             shutil.copy2(ROOT / name, dashboard)
         shutil.copytree(ROOT / "icons", dashboard / "icons")
         (dashboard / "collector").mkdir()

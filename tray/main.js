@@ -1,17 +1,17 @@
 const { app, BrowserWindow, Menu, Notification, Tray, dialog, ipcMain, nativeImage, powerMonitor, screen, shell } = require('electron');
-const { execFile, spawn } = require('node:child_process');
+const { spawn } = require('node:child_process');
 const { randomBytes } = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const readline = require('node:readline');
-const { promisify } = require('node:util');
 const { createQuotaResetTracker, quotaLabel, quotaSlots } = require('./quota-resets');
 const { checkForUpdate, downloadUpdate, verifyInstaller } = require('./updates');
 
 const NAME = 'AI Usage Tray';
 const USAGE_REFRESH_OPTIONS = [1, 3, 5, 10];
 const DEFAULT_USAGE_REFRESH_MINUTES = 5;
+const CHRISTMAS_THEMES = ['auto', 'on', 'off'];
 const COMPLETION_INTERVAL = 5000;
 const UPDATE_CHECK_INTERVAL = 60 * 60_000;
 const MINI_WIDTH = 270;
@@ -24,7 +24,6 @@ const PROVIDERS = [
   { key: 'agy', name: 'Antigravity', short: 'Ag' },
 ];
 const providerKeys = new Set(PROVIDERS.map(provider => provider.key));
-const runFile = promisify(execFile);
 const dashboardToken = randomBytes(32).toString('hex');
 const completionSince = String(Date.now() / 1000);
 const dateFormats = Object.fromEntries(['ko', 'en'].map(language =>
@@ -38,6 +37,7 @@ const trayCopy = {
     refreshInterval: '한도 조회 간격', minutes: value => `${value}분`,
     refresh: '지금 새로고침', mini: '미니 위젯', dashboard: '대시보드 열기', notifications: '완료 알림',
     startup: '로그인 시 자동 실행', language: '표시 언어', quit: '종료',
+    christmas: '크리스마스 테마', christmasModes: { auto: '자동 (12월 1~25일)', on: '항상 켜기', off: '끄기' },
     appVersion: version => `현재 버전 v${version}`,
     updateCheck: '앱 업데이트 확인', updateReady: tag => `앱 업데이트 ${tag}`, updateBusy: '업데이트 확인 또는 다운로드 중',
     updateCurrent: '최신 버전을 사용 중입니다.', updateInstall: '다운로드 및 설치', updateCancel: '나중에',
@@ -55,6 +55,7 @@ const trayCopy = {
     refreshInterval: 'Usage refresh interval', minutes: englishMinutes,
     refresh: 'Refresh now', mini: 'Mini widget', dashboard: 'Open dashboard', notifications: 'Completion alerts',
     startup: 'Launch at login', language: 'Language', quit: 'Quit',
+    christmas: 'Christmas theme', christmasModes: { auto: 'Automatic (December 1–25)', on: 'Always on', off: 'Off' },
     appVersion: version => `Current version v${version}`,
     updateCheck: 'Check for app updates', updateReady: tag => `Update available · ${tag}`, updateBusy: 'Checking or downloading update',
     updateCurrent: 'You have the latest version.', updateInstall: 'Download and install', updateCancel: 'Later',
@@ -97,7 +98,9 @@ let miniWindow;
 let miniVisible = true;
 let miniLanguage;
 let miniCompact = false;
+let christmasTheme = 'auto';
 const pendingCompletions = new Set();
+const MAX_DELIVERED_COMPLETIONS = 500;
 const deliveredCompletions = new Set();
 let completionAcknowledgments = [];
 const observeQuotaResets = createQuotaResetTracker();
@@ -188,7 +191,7 @@ function preferencesPath() {
 function savePreferences() {
   try {
     const preferences = {
-      miniVisible, miniLanguage, miniCompact, usageRefreshMinutes, notifications,
+      miniVisible, miniLanguage, miniCompact, christmasTheme, usageRefreshMinutes, notifications,
       pendingCompletions: [...pendingCompletions],
     };
     const file = preferencesPath();
@@ -228,6 +231,14 @@ function setTrayLanguage(language) {
   renderTray();
 }
 
+function setChristmasTheme(theme) {
+  if (theme === christmasTheme) return;
+  christmasTheme = theme;
+  savePreferences();
+  miniWindow?.webContents.send('usage-mini:christmas-theme', theme);
+  renderTray();
+}
+
 function savePendingCompletions() {
   savePreferences();
   sendPendingCompletions();
@@ -235,15 +246,22 @@ function savePendingCompletions() {
 
 async function openDesktopAgent(provider) {
   try {
-    const args = ['-I', '-B', path.join(dashboard, 'desktop_agents.py'), provider];
-    if (WINDOWS) {
+    const base = await backend();
+    const payload = { provider };
+    if (WINDOWS && miniWindow && !miniWindow.isDestroyed()) {
       const handle = miniWindow.getNativeWindowHandle();
-      args.push(String(handle.length === 8 ? handle.readBigUInt64LE() : handle.readUInt32LE()));
+      payload.source = Number(handle.length === 8 ? handle.readBigUInt64LE() : handle.readUInt32LE());
     }
-    const { stdout } = await runFile(python, args, { windowsHide: true, timeout: 30000 });
-    const result = stdout.trim();
+    const response = await fetch(`${base}/api/focus`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Usage-Tray-Token': dashboardToken },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(30000),
+    });
+    if (!response.ok) throw new Error(`Focus returned HTTP ${response.status}`);
+    const { result } = await response.json();
     if (result === 'foreground' && pendingCompletions.delete(provider)) savePendingCompletions();
-    return result;
+    return result || 'blocked';
   } catch (error) {
     console.error(error.message);
     return 'blocked';
@@ -304,6 +322,7 @@ async function setMiniVisible(visible, save = true) {
       miniWindow.webContents.on('will-navigate', event => event.preventDefault());
       miniWindow.webContents.on('did-finish-load', () => {
         miniWindow.webContents.send('usage-mini:language', miniLanguage);
+        miniWindow.webContents.send('usage-mini:christmas-theme', christmasTheme);
         sendPendingCompletions();
       });
       miniWindow.on('close', event => {
@@ -315,7 +334,7 @@ async function setMiniVisible(visible, save = true) {
     }
     const url = `${base}/mini`;
     if (miniWindow.webContents.getURL().split('#', 1)[0] !== url) {
-      const settings = new URLSearchParams({ lang: miniLanguage, compact: miniCompact ? '1' : '0' });
+      const settings = new URLSearchParams({ lang: miniLanguage, compact: miniCompact ? '1' : '0', christmas: christmasTheme });
       await miniWindow.loadURL(`${url}#${settings}`);
     }
     if (miniVisible && !stopping) {
@@ -366,6 +385,10 @@ function renderTray() {
       { label: '한국어', type: 'radio', checked: miniLanguage === 'ko', click: () => setTrayLanguage('ko') },
       { label: 'English', type: 'radio', checked: miniLanguage === 'en', click: () => setTrayLanguage('en') },
     ] },
+    { label: text.christmas, submenu: CHRISTMAS_THEMES.map(theme => ({
+      label: text.christmasModes[theme], type: 'radio', checked: theme === christmasTheme,
+      click: () => setChristmasTheme(theme),
+    })) },
     { label: text.notifications, type: 'checkbox', checked: notifications, click: item => {
       notifications = item.checked;
       savePreferences();
@@ -497,11 +520,14 @@ function refresh() {
   refreshPromise = (async () => {
     try {
       const base = await backend();
+      const authHeaders = { 'X-Usage-Tray-Token': dashboardToken };
       if (!usage) {
-        usage = await getJson(base, '/api/usage');
+        usage = await getJson(base, '/api/usage', { headers: authHeaders });
         renderTray();
       }
-      usage = await getJson(base, '/api/refresh', { method: 'POST', headers: { 'X-Dashboard-Refresh': '1' } });
+      usage = await getJson(base, '/api/refresh', {
+        method: 'POST', headers: { ...authHeaders, 'X-Dashboard-Refresh': '1' },
+      });
       updateQuotaResetNotice(usage);
       connectionLost = false;
     } catch (error) {
@@ -565,6 +591,9 @@ async function pollCompletions() {
     for (const { id, provider } of events) {
       if (!providerKeys.has(provider) || deliveredCompletions.has(id)) continue;
       deliveredCompletions.add(id);
+      if (deliveredCompletions.size > MAX_DELIVERED_COMPLETIONS) {
+        deliveredCompletions.delete(deliveredCompletions.values().next().value);
+      }
       counts[provider] = (counts[provider] ?? 0) + 1;
     }
     completionAcknowledgments = events.map(event => event.id);
@@ -578,7 +607,7 @@ async function pollCompletions() {
     if (changed) savePendingCompletions();
     showCompletions(counts);
     if (!refreshPromise && usageCheckedAt && usageCheckedAt !== usage?.checkedAt) {
-      const snapshot = await getJson(origin, '/api/usage');
+      const snapshot = await getJson(origin, '/api/usage', { headers: { 'X-Usage-Tray-Token': dashboardToken } });
       if (!refreshPromise && snapshot.checkedAt > (usage?.checkedAt ?? 0)) {
         usage = snapshot;
         updateQuotaResetNotice(usage);
@@ -606,6 +635,7 @@ if (!app.requestSingleInstanceLock()) {
       const preferences = JSON.parse(fs.readFileSync(preferencesPath(), 'utf8'));
       miniVisible = preferences.miniVisible !== false;
       miniCompact = preferences.miniCompact === true;
+      if (CHRISTMAS_THEMES.includes(preferences.christmasTheme)) christmasTheme = preferences.christmasTheme;
       notifications = preferences.notifications !== false;
       if (preferences.miniLanguage === 'ko' || preferences.miniLanguage === 'en') miniLanguage = preferences.miniLanguage;
       if (USAGE_REFRESH_OPTIONS.includes(preferences.usageRefreshMinutes)) {

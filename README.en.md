@@ -14,6 +14,7 @@ The screenshots use sample data. [Browser dashboard preview](docs/dashboard-prev
 
 | Version | Highlights |
 | --- | --- |
+| [v1.0.5](https://github.com/hoyo870/agent-usage-tray/releases/tag/v1.0.5) | Christmas theme (auto Dec 1–25 or manual, falling snow and Santa rabbit), improved Claude API error and stale waiting detection, hardened localhost auth and subprocess safety, reduced polling/memory overhead, and cleaner Windows upgrades. |
 | [v1.0.4](https://github.com/hoyo870/agent-usage-tray/releases/tag/v1.0.4) | Tray version and app update checks, completion recovery after a backend restart, improved Antigravity activity selection, and nonstandard Codex quota windows. |
 | [v1.0.3](https://github.com/hoyo870/agent-usage-tray/releases/tag/v1.0.3) | Improved Antigravity and Claude Code activity, a 5-minute default refresh, safer background checks, widget reconnection, and Windows setup and removal. |
 | [v1.0.2](https://github.com/hoyo870/agent-usage-tray/releases/tag/v1.0.2) | Five pixel rabbit animations, next recharge countdown, and 1-, 3-, 5-, or 10-minute refresh. Fixes recurring Windows Terminal pop-ups and missed Codex activity. |
@@ -38,12 +39,19 @@ The Windows x64 installer includes Electron and Python. To look up usage for an 
 - Select **Language** from the tray menu to switch between English and Korean. Use **Open dashboard** to see available model, reasoning effort, and reset times.
 - **Completion alerts** use local session events. The available task states and completion events depend on the agent.
 - The widget shows a **usage limit reset** notice when an automatic or manual refresh confirms a five-hour or weekly reset. Reopen the widget to see notices detected while it was hidden.
+- **Christmas theme** in the tray menu turns on automatically from December 1 to 25 in your local time. Choose **Always on** or **Off** to override it. Snow falls in the widget, and the rabbit wears a Santa hat when all agents are idle.
 
 A number prefixed with `~` is a saved reading. A dash means usage is unavailable. Task titles and state come from local agent records. The browser dashboard is served on the local computer.
 
 Antigravity activity uses local records from both the desktop app and CLI. Claude Code uses local session records and can also read active session signals on Windows.
 
 The tray skips Antigravity usage checks when the CLI's slash commands are disabled. The browser dashboard displays reset and last checked times in the computer's local time zone.
+
+## Privacy & Background Polling Safety
+
+- **Zero quota/token burn**: Usage queries call metadata-only CLI commands (`claude --safe-mode -p /usage`, Codex `account/rateLimits/read`, `agy -p /quota`) without running model inference.
+- **Read-only local inspection**: Task status and completion alerts read local session metadata (`~/.claude`, `~/.codex`, `~/.gemini`) in read-only mode and never send conversation contents off your machine.
+- **Localhost-only server**: The local server binds exclusively to `127.0.0.1` with token and `Origin` checks.
 
 ## Build
 
@@ -55,9 +63,9 @@ python -B tray/build.py windows-x64 --resource-editor "C:\path\rcedit-x64.exe" -
 
 For in-app installation of signed releases, pass the Windows code-signing certificate's SHA‑256 fingerprint via `--update-signer-sha256` and Authenticode-sign the resulting installer with that certificate.
 
-### macOS
+### macOS (Experimental / Unverified)
 
-**Verification status** Package structure and integrity were checked for earlier Apple Silicon and Intel ZIPs. Installing and running v1.0.4 on a Mac remain unverified.
+> **Note**: **Windows x64** is currently the only verified and supported release platform. The macOS build script below is experimental and has not been verified on real Mac hardware.
 
 On macOS, run the command for your architecture. `--mac-pkg` uses macOS `pkgbuild`. The `.app` ZIP can also be created in WSL by passing a Linux `rcodesign` executable via `--signer`. The build uses ad-hoc signing. Developer ID signing and Apple notarization are separate.
 

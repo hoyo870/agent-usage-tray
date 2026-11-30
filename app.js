@@ -202,7 +202,7 @@ async function start() {
 
   button.addEventListener('click', refresh);
   try {
-    render(await request('/api/usage'));
+    render(await request('/api/usage', { headers: { 'X-Dashboard-Client': '1' } }));
   } catch {
     feedback.textContent = text.loadFailed;
   } finally {
