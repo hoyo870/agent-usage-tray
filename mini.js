@@ -49,6 +49,7 @@ const savedLanguage = settings.get('lang');
 let language = savedLanguage === 'ko' || savedLanguage === 'en'
   ? savedLanguage : (navigator.language.toLowerCase().startsWith('ko') ? 'ko' : 'en');
 let compact = settings.get('compact') === '1';
+let powerPaused = false;
 let snapshot;
 let connectionLost = false;
 let pending = new Set();
@@ -217,7 +218,7 @@ function render() {
   const text = copy[language];
   const christmas = christmasEnabled(christmasTheme);
   main.dataset.christmas = christmas;
-  setChristmasSnow(christmas, compact);
+  setChristmasSnow(christmas, compact, powerPaused);
   let active = 0;
   for (const [key, row] of Object.entries(rows)) {
     const unread = pending.has(key);
@@ -321,6 +322,10 @@ window.usageMini?.onLanguage(next => {
 window.usageMini?.onChristmasTheme?.(next => {
   if (!christmasThemes.includes(next)) return;
   christmasTheme = next;
+  render();
+});
+window.usageMini?.onPowerPaused?.(paused => {
+  powerPaused = Boolean(paused);
   render();
 });
 densityButton.addEventListener('click', () => {

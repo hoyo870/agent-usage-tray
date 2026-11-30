@@ -8,11 +8,20 @@ const REPO = 'hoyo870/agent-usage-tray';
 const INSTALLER = 'AI-Usage-Tray-Setup-x64.exe';
 const MAX_BYTES = 512 * 1024 * 1024;
 const ASSET_HOSTS = new Set(['github.com', 'release-assets.githubusercontent.com', 'objects.githubusercontent.com']);
+const MIN_FREE_BYTES = 450 * 1024 * 1024;
 const runFile = promisify(execFile);
+let releaseEtag = null;
+let cachedRelease = null;
 
 function versionParts(value) {
-  const match = /^v?(\d{1,6})\.(\d{1,6})\.(\d{1,6})$/.exec(value);
+  const match = /^v?(\d{1,6})\.(\d{1,6})\.(\d{1,6})(?:\.0)?$/.exec(String(value ?? '').trim());
   return match?.slice(1).map(Number);
+}
+
+function sameVersion(actual, expected) {
+  const left = versionParts(actual);
+  const right = versionParts(expected);
+  return Boolean(left && right && left.every((part, index) => part === right[index]));
 }
 
 function isNewer(tag, current) {
@@ -23,15 +32,8 @@ function isNewer(tag, current) {
   return firstDifference >= 0 && release[firstDifference] > installed[firstDifference];
 }
 
-async function checkForUpdate(current, request = fetch) {
-  const response = await request(`https://api.github.com/repos/${REPO}/releases/latest`, {
-    headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'AI-Usage-Tray' },
-    redirect: 'error', signal: AbortSignal.timeout(10_000),
-  });
-  if (response.status === 404) return null;
-  if (!response.ok) throw new Error(`GitHub returned HTTP ${response.status}`);
-  const release = await response.json();
-  if (release.draft || release.prerelease || !isNewer(release.tag_name, current)) return null;
+function parseRelease(release, current) {
+  if (!release || release.draft || release.prerelease || !isNewer(release.tag_name, current)) return null;
   const url = `https://github.com/${REPO}/releases/download/${release.tag_name}/${INSTALLER}`;
   const asset = release.assets?.find(asset => asset.name === INSTALLER && asset.browser_download_url === url);
   if (!asset || asset.state !== 'uploaded' || !Number.isSafeInteger(asset.size) ||
@@ -40,6 +42,34 @@ async function checkForUpdate(current, request = fetch) {
   }
   return { tag: release.tag_name, url, bytes: asset.size, sha256: asset.digest.slice(7).toLowerCase(),
     release: `https://github.com/${REPO}/releases/tag/${release.tag_name}` };
+}
+
+async function checkForUpdate(current, request = fetch) {
+  const headers = { Accept: 'application/vnd.github+json', 'User-Agent': 'AI-Usage-Tray' };
+  if (releaseEtag && request === fetch) headers['If-None-Match'] = releaseEtag;
+  const response = await request(`https://api.github.com/repos/${REPO}/releases/latest`, {
+    headers, redirect: 'error', signal: AbortSignal.timeout(10_000),
+  });
+  if (response.status === 304 && cachedRelease) return parseRelease(cachedRelease, current);
+  if (response.status === 404) return null;
+  if (!response.ok) throw new Error(`GitHub returned HTTP ${response.status}`);
+  const release = await response.json();
+  if (request === fetch) {
+    releaseEtag = response.headers?.get?.('etag') || releaseEtag;
+    cachedRelease = release;
+  }
+  return parseRelease(release, current);
+}
+
+async function hasDiskSpace(targetDir, requiredBytes = MIN_FREE_BYTES) {
+  try {
+    await fs.mkdir(targetDir, { recursive: true });
+    if (typeof fs.statfs !== 'function') return true;
+    const stats = await fs.statfs(targetDir);
+    return Number(stats.bavail) * Number(stats.bsize) >= requiredBytes;
+  } catch {
+    return true;
+  }
 }
 
 async function fetchInstaller(url, request) {
@@ -94,7 +124,7 @@ async function downloadUpdate(update, cache, request = fetch) {
 
 async function verifyInstaller(installer, tag, signer = '', run = runFile) {
   const requireSignature = Boolean(signer);
-  if (requireSignature && !/^[a-f0-9]{64}$/.test(signer)) return false;
+  if (requireSignature && !/^[a-f0-9]{64}$/.test(signer)) return { ok: false, reason: 'invalid_signer' };
   const powershell = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
   const signatureCheck = requireSignature ? `
     $signature = Get-AuthenticodeSignature -LiteralPath $item.FullName
@@ -113,11 +143,17 @@ async function verifyInstaller(installer, tag, signer = '', run = runFile) {
       env: { ...process.env, AI_USAGE_TRAY_INSTALLER: installer }, windowsHide: true, timeout: 25_000,
     });
     const result = JSON.parse(stdout);
-    const metadataValid = result.Product === 'AI Usage Tray' && result.Version === tag.replace(/^v/, '');
-    return metadataValid && (!requireSignature || result.Signer?.toLowerCase() === signer);
-  } catch {
-    return false;
+    if (result.Product !== 'AI Usage Tray' || !sameVersion(result.Version, tag)) {
+      return { ok: false, reason: 'version_mismatch' };
+    }
+    if (requireSignature && result.Signer?.toLowerCase() !== signer) {
+      return { ok: false, reason: 'signature_invalid' };
+    }
+    return { ok: true, reason: null };
+  } catch (error) {
+    if (requireSignature && error?.code === 3) return { ok: false, reason: 'signature_invalid' };
+    return { ok: false, reason: 'verify_error' };
   }
 }
 
-module.exports = { checkForUpdate, downloadUpdate, verifyInstaller };
+module.exports = { checkForUpdate, downloadUpdate, hasDiskSpace, verifyInstaller };

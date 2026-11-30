@@ -131,9 +131,10 @@ Section "AI Usage Tray"
   SetShellVarContext current
   SetOutPath "$INSTDIR"
   ClearErrors
-  ; Remove previous app/dashboard payload files so deleted files do not linger across upgrades.
+  ; Remove previous app/dashboard/python payload files so deleted files do not linger across upgrades.
   RMDir /r "$INSTDIR\resources\app"
   RMDir /r "$INSTDIR\resources\dashboard"
+  RMDir /r "$INSTDIR\resources\python"
   File /r "${BUNDLE}\*"
   IfErrors install_failed
   WriteUninstaller "$INSTDIR\Uninstall.exe"

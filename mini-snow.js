@@ -12,6 +12,7 @@ function createChristmasSnow(canvas) {
   const compactFlakes = flakes.slice(0, 35);
   let enabled = false;
   let compact = false;
+  let paused = false;
   let elapsed = 0;
   let previous;
   let frame;
@@ -65,18 +66,19 @@ function createChristmasSnow(canvas) {
   function sync() {
     cancelAnimationFrame(frame);
     previous = undefined;
-    if (!enabled || document.hidden) return;
+    if (!enabled || document.hidden || paused) return;
     paint();
     if (!reducedMotion.matches) frame = requestAnimationFrame(tick);
   }
 
-  new ResizeObserver(() => { if (enabled && !document.hidden) paint(); }).observe(canvas);
+  new ResizeObserver(() => { if (enabled && !document.hidden && !paused) paint(); }).observe(canvas);
   document.addEventListener('visibilitychange', sync);
   reducedMotion.addEventListener('change', sync);
-  return (show, small) => {
-    if (show === enabled && small === compact) return;
+  return (show, small, hold = false) => {
+    if (show === enabled && small === compact && hold === paused) return;
     enabled = show;
     compact = small;
+    paused = hold;
     canvas.hidden = !enabled;
     if (!enabled) elapsed = 0;
     sync();

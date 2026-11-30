@@ -9,6 +9,9 @@ contextBridge.exposeInMainWorld('usageMini', {
   onChristmasTheme: callback => {
     ipcRenderer.on('usage-mini:christmas-theme', (_event, theme) => callback(theme));
   },
+  onPowerPaused: callback => {
+    ipcRenderer.on('usage-mini:power-paused', (_event, paused) => callback(Boolean(paused)));
+  },
   dashboard: () => ipcRenderer.send('usage-mini:dashboard'),
   openAgent: provider => ipcRenderer.invoke('usage-mini:open-agent', provider),
   onPending: callback => {

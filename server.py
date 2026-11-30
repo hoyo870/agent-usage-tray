@@ -450,8 +450,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return True
         if self.tray_request():
             return True
-        return (self.headers.get("X-Dashboard-Client") == "1"
-                and self.headers.get("Sec-Fetch-Site") == "same-origin")
+        if self.headers.get("X-Dashboard-Client") != "1":
+            return False
+        fetch_site = self.headers.get("Sec-Fetch-Site")
+        if fetch_site is not None and fetch_site != "same-origin":
+            return False
+        origin = self.headers.get("Origin")
+        return origin is None or origin == f"http://{HOST}:{self.server.server_port}"
 
     def do_GET(self):
         if not self.valid_host():

@@ -6,7 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const readline = require('node:readline');
 const { createQuotaResetTracker, quotaLabel, quotaSlots } = require('./quota-resets');
-const { checkForUpdate, downloadUpdate, verifyInstaller } = require('./updates');
+const { checkForUpdate, downloadUpdate, hasDiskSpace, verifyInstaller } = require('./updates');
 
 const NAME = 'AI Usage Tray';
 const USAGE_REFRESH_OPTIONS = [1, 3, 5, 10];
@@ -43,6 +43,9 @@ const trayCopy = {
     updateCurrent: '최신 버전을 사용 중입니다.', updateInstall: '다운로드 및 설치', updateCancel: '나중에',
     updatePrompt: '설치가 완료되면 AI Usage Tray가 다시 열립니다.', updateError: '업데이트를 진행하지 못했습니다.',
     updateManual: 'GitHub에서 보기', updateUnsigned: '이 설치본은 앱에서 게시자 서명을 확인할 수 없습니다. GitHub 릴리스 페이지에서 직접 설치할 수 있습니다.',
+    updateVersionMismatch: '다운로드한 설치본의 제품명 또는 버전 정보가 일치하지 않습니다. GitHub 릴리스 페이지에서 직접 확인해 주세요.',
+    updateVerifyError: '설치본 검증을 완료하지 못했습니다(보안 정책 또는 시스템 환경 제한). GitHub 릴리스 페이지에서 직접 설치할 수 있습니다.',
+    updateDiskSpace: '업데이트에 필요한 디스크 여유 공간(약 450MB)이 부족합니다. 공간을 확보한 뒤 다시 시도해 주세요.',
     count: (name, count) => `${name} ${count}건`,
     last: (time, labels) => `최근 완료 ${time} · ${labels}`,
     completed: labels => `${labels} 답변 완료`, notice: '새 답변을 확인해 주세요.',
@@ -61,6 +64,9 @@ const trayCopy = {
     updateCurrent: 'You have the latest version.', updateInstall: 'Download and install', updateCancel: 'Later',
     updatePrompt: 'AI Usage Tray will reopen after setup.', updateError: 'Could not complete the update.',
     updateManual: 'View on GitHub', updateUnsigned: 'The publisher signature could not be verified. You can install manually from the GitHub release page.',
+    updateVersionMismatch: 'The downloaded installer version or product metadata did not match. Please verify on the GitHub release page.',
+    updateVerifyError: 'Could not verify the downloaded installer due to system policy or environment restrictions. You can install manually from GitHub.',
+    updateDiskSpace: 'Not enough free disk space (about 450 MB required) to download and back up the update.',
     count: (name, count) => `${name} (${count})`,
     last: (time, labels) => `Last completed ${time} · ${labels}`,
     completed: labels => `${labels} finished`, notice: 'Open the agent to review the latest reply.',
@@ -99,6 +105,7 @@ let miniVisible = true;
 let miniLanguage;
 let miniCompact = false;
 let christmasTheme = 'auto';
+let powerPaused = false;
 const pendingCompletions = new Set();
 const MAX_DELIVERED_COMPLETIONS = 500;
 const deliveredCompletions = new Set();
@@ -323,6 +330,7 @@ async function setMiniVisible(visible, save = true) {
       miniWindow.webContents.on('did-finish-load', () => {
         miniWindow.webContents.send('usage-mini:language', miniLanguage);
         miniWindow.webContents.send('usage-mini:christmas-theme', christmasTheme);
+        miniWindow.webContents.send('usage-mini:power-paused', powerPaused);
         sendPendingCompletions();
       });
       miniWindow.on('close', event => {
@@ -420,9 +428,15 @@ function supportsUpdate() {
     fs.existsSync(path.join(path.dirname(process.execPath), 'Uninstall.exe'));
 }
 
-async function openManualUpdate(text) {
+function setPowerPaused(paused) {
+  if (paused === powerPaused) return;
+  powerPaused = paused;
+  miniWindow?.webContents.send('usage-mini:power-paused', powerPaused);
+}
+
+async function openManualUpdate(text, detail = text.updateUnsigned) {
   const choice = await dialog.showMessageBox({
-    type: 'info', title: NAME, message: text.updateReady(availableUpdate.tag), detail: text.updateUnsigned,
+    type: 'info', title: NAME, message: text.updateReady(availableUpdate.tag), detail,
     buttons: [text.updateManual, text.updateCancel], defaultId: 1, cancelId: 1,
   });
   if (choice.response === 0 && !stopping) await shell.openExternal(availableUpdate.release);
@@ -482,11 +496,18 @@ async function checkUpdates(interactive = false) {
       buttons: [text.updateInstall, text.updateCancel], defaultId: 1, cancelId: 1,
     });
     if (choice.response !== 0 || stopping) return;
+    if (!await hasDiskSpace(cache)) {
+      if (!stopping) await dialog.showMessageBox({ type: 'error', title: NAME, message: text.updateDiskSpace });
+      return;
+    }
     const installer = await downloadUpdate(availableUpdate, cache);
     if (stopping) return;
-    if (!await verifyInstaller(installer, availableUpdate.tag, signer)) {
+    const verification = await verifyInstaller(installer, availableUpdate.tag, signer);
+    if (!verification.ok) {
       await fs.promises.rm(installer, { force: true });
-      if (!stopping) await openManualUpdate(text);
+      const detail = verification.reason === 'version_mismatch' ? text.updateVersionMismatch :
+        verification.reason === 'verify_error' ? text.updateVerifyError : text.updateUnsigned;
+      if (!stopping) await openManualUpdate(text, detail);
       return;
     }
     await handOffUpdate(cache, installer, availableUpdate.tag);
@@ -686,7 +707,13 @@ if (!app.requestSingleInstanceLock()) {
       initialUpdateTimer = setTimeout(() => checkUpdates(), 20_000);
       updateTimer = setInterval(() => checkUpdates(), UPDATE_CHECK_INTERVAL);
     }
-    powerMonitor.on('resume', refresh);
+    powerMonitor.on('lock-screen', () => setPowerPaused(true));
+    powerMonitor.on('unlock-screen', () => setPowerPaused(false));
+    powerMonitor.on('suspend', () => setPowerPaused(true));
+    powerMonitor.on('resume', () => {
+      setPowerPaused(false);
+      refresh();
+    });
     refresh();
     if (miniVisible) void setMiniVisible(true, false);
     if (WINDOWS && updateReadyFile === path.join(app.getPath('userData'), 'updates', 'worker', 'app-ready')) {
