@@ -1,5 +1,6 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from hmac import compare_digest
 import json
@@ -10,7 +11,7 @@ import re
 import shutil
 import subprocess
 import sys
-from threading import Lock, Thread, Timer
+from threading import Event, Lock, Thread, Timer
 import time
 from urllib.error import URLError
 from urllib.request import urlopen
@@ -89,13 +90,12 @@ def quota_window(label, window):
     if not isinstance(window, dict):
         return None
     value = window.get("usedPercent")
-    if type(value) not in (int, float) or not math.isfinite(value):
+    if type(value) not in (int, float) or (type(value) is float and not math.isfinite(value)):
         return None
-    reset = window.get("resetsAt")
     return {
         "label": label,
         "usedPercent": min(max(value, 0), 100),
-        "resetsAt": reset if type(reset) in (int, float) and math.isfinite(reset) else None,
+        "resetsAt": cached_timestamp(window.get("resetsAt")),
     }
 
 
@@ -178,8 +178,29 @@ def claude_selection(config):
 
 
 def codex_card(data, live):
+    limits = data.get("limits")
+    readings = []
+    if isinstance(limits, list):
+        for index, limit in enumerate(limits[:2]):
+            if not isinstance(limit, dict):
+                continue
+            minutes = limit.get("windowMinutes")
+            if type(minutes) is not int or not 0 < minutes <= 2**31 - 1:
+                label = "기간 미제공"
+            elif minutes % 1440 == 0 and minutes != 1440:
+                label = f"{minutes // 1440}일"
+            elif minutes % 60 == 0:
+                label = f"{minutes // 60}시간"
+            else:
+                label = f"{minutes}분"
+            reading = quota_window(label, limit)
+            if reading:
+                slot = limit.get("slot")
+                reading["slot"] = slot if slot in ("primary", "secondary") else ("primary", "secondary")[index]
+                readings.append(reading)
     return {"status": "live" if live else "saved", "capturedAt": data.get("capturedAt"),
-            "windows": windows(data), "source": "Codex App Server" if live else "Codex 저장 기록"}
+            "windows": readings if isinstance(limits, list) else windows(data),
+            "source": "Codex App Server" if live else "Codex 저장 기록"}
 
 
 def agy_card(data, live):
@@ -262,11 +283,18 @@ def configured_settings():
 def newest(*cards):
     valid = [card for card in cards if has_usage(card)]
     if valid:
-        return dict(max(valid, key=lambda card: card.get("capturedAt") or 0), status="saved")
+        card = max(valid, key=lambda entry: cached_timestamp(entry.get("capturedAt")) or 0)
+        return dict(card, status="saved", capturedAt=cached_timestamp(card.get("capturedAt")))
     return {"status": "unavailable", "windows": []}
 
 
 def cached_timestamp(value):
+    if isinstance(value, str):
+        try:
+            date = datetime.fromisoformat(value)
+            value = date.timestamp() if date.tzinfo is not None else None
+        except (ValueError, OverflowError, OSError):
+            return None
     return value if type(value) in (int, float) and 0 < value < 8.64e12 else None
 
 
@@ -275,6 +303,7 @@ def cached_windows(rows):
         return []
     return [
         {"label": row["label"], "usedPercent": row["usedPercent"], "resetsAt": cached_timestamp(row.get("resetsAt")),
+         **({"slot": row["slot"]} if row.get("slot") in ("primary", "secondary") else {}),
          "resetText": row["resetText"] if isinstance(row.get("resetText"), str) else None}
         for row in rows
         if isinstance(row, dict) and isinstance(row.get("label"), str) and
@@ -423,9 +452,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
         elif self.path in ("/api/completions", "/api/activity") and not self.tray_request():
             self.send_error(403)
         elif self.path == "/api/completions" and self.server.completions:
-            counts = self.server.completions.poll()
-            track_foreground = counts or self.headers.get("X-Dashboard-Pending") == "1"
-            self.send_json({"counts": counts, "foreground": self.server.foreground() if track_foreground else None,
+            acknowledged = self.headers.get("X-Dashboard-Ack", "").split(",")[:128]
+            events = self.server.completions.events(acknowledged)
+            track_foreground = events or self.headers.get("X-Dashboard-Pending") == "1"
+            self.send_json({"events": events, "foreground": self.server.foreground() if track_foreground else None,
                             "usageCheckedAt": self.server.usage.snapshot["checkedAt"]})
         elif self.path == "/api/activity" and self.server.activity:
             quota = self.server.usage.page_snapshot()
@@ -466,6 +496,7 @@ def main():
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--cache", type=Path, default=CACHE)
     parser.add_argument("--watch-parent", action="store_true")
+    parser.add_argument("--completion-since", type=float)
     args = parser.parse_args()
     token = os.environ.pop("AI_USAGE_TRAY_TOKEN", "").encode("utf-8")
     url = HOST_URL if args.port == 8765 else f"http://{HOST}:{args.port}"
@@ -500,9 +531,13 @@ def main():
             from activity import ActivityReader
             from desktop_agents import foreground_provider
             sys.path.pop(0)
-            server.completions = CompletionWatch()
+            since = args.completion_since
+            server.completions = CompletionWatch(started=cached_timestamp(since),
+                                                 checkpoint=args.cache.with_name("completion-state.json"))
             server.activity = ActivityReader()
             server.foreground = foreground_provider
+            scans_stopped = Event()
+            Thread(target=server.completions.run, args=(scans_stopped,), daemon=True).start()
             Thread(target=stop_when_parent_exits, args=(server,), daemon=True).start()
         print(f"AI usage dashboard  {url}/  (Ctrl+C to stop)", flush=True)
         if args.open:
@@ -511,6 +546,9 @@ def main():
             server.serve_forever()
         except KeyboardInterrupt:
             pass
+        finally:
+            if server.completions:
+                scans_stopped.set()
 
 
 if __name__ == "__main__":

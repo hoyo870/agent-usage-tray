@@ -466,6 +466,29 @@ main[data-compact="true"] .usage-value {
   line-height: 14px;
 }
 
+main[data-compact="true"]:has([data-custom="true"]) .usage-caption {
+  visibility: hidden;
+}
+
+main[data-compact="true"]:has([data-custom="true"]) .usage-reading {
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-areas: "period value" "meter meter";
+  column-gap: 2px;
+}
+
+main[data-compact="true"]:has([data-custom="true"]) .usage-period {
+  position: static;
+  width: auto;
+  height: auto;
+  clip-path: none;
+  font-size: 8px;
+  text-overflow: ellipsis;
+}
+
+main[data-compact="true"]:has([data-custom="true"]) .usage-value {
+  font-size: 11px;
+}
+
 main[data-compact="true"] meter,
 main[data-compact="true"] meter::-webkit-meter-bar {
   height: 4px;

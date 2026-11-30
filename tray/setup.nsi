@@ -143,12 +143,15 @@ Section "AI Usage Tray"
   WriteRegStr HKCU "${KEY}" "UninstallString" '$\"$INSTDIR\Uninstall.exe$\"'
   WriteRegDWORD HKCU "${KEY}" "NoModify" 1
   WriteRegDWORD HKCU "${KEY}" "NoRepair" 1
+  IfErrors install_failed
   ${If} $StartOnLogin == ${BST_CHECKED}
     WriteRegStr HKCU "${RUN}" "AI Usage Tray" '$\"$INSTDIR\${EXECUTABLE}$\"'
+    IfErrors install_failed
   ${Else}
     ReadRegStr $0 HKCU "${RUN}" "AI Usage Tray"
     ${If} $0 == '$\"$INSTDIR\${EXECUTABLE}$\"'
       DeleteRegValue HKCU "${RUN}" "AI Usage Tray"
+      IfErrors install_failed
     ${EndIf}
   ${EndIf}
   Goto install_done

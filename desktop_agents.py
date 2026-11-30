@@ -21,10 +21,10 @@ WINDOWS_APP_BY_NAME = {name.casefold(): key for key, names in WINDOWS_APP_NAMES.
 MAC_APP_BY_NAME = {name.casefold(): key for key, names in MAC_APP_NAMES.items() for name in names}
 
 
-def run(command, timeout=4):
+def run(command, timeout=4, env=None):
     try:
         result = subprocess.run(command, capture_output=True, encoding="utf-8", errors="replace",
-                                timeout=timeout, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                                timeout=timeout, env=env, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         return result.stdout.strip() if result.returncode == 0 else None
     except (OSError, subprocess.SubprocessError):
         return None
@@ -190,7 +190,7 @@ def activate_existing_window(app, source):
     return "already-open"
 
 
-def windows_app_process(app):
+def windows_session_processes():
     tasklist = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/tasklist.exe"
     session = win.DWORD()
     if not kernel.ProcessIdToSessionId(os.getpid(), ctypes.byref(session)):
@@ -198,8 +198,13 @@ def windows_app_process(app):
     output = run([tasklist, "/fi", f"SESSION eq {session.value}", "/fo", "csv", "/nh"], timeout=3)
     if output is None:
         return None
-    return any(WINDOWS_APP_BY_NAME.get(Path(row[0]).stem.casefold()) == app
-               for row in csv.reader(output.splitlines()) if len(row) > 1 and row[1].isdigit())
+    return [(Path(row[0]).stem.casefold(), int(row[1])) for row in csv.reader(output.splitlines())
+            if len(row) > 1 and row[1].isdigit()]
+
+
+def windows_app_process(app):
+    processes = windows_session_processes()
+    return None if processes is None else any(WINDOWS_APP_BY_NAME.get(name) == app for name, _ in processes)
 
 
 def reuse_windows_app(app, source):

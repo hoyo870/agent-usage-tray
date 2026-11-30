@@ -147,20 +147,30 @@ async function openAgent(key, card) {
 
 function renderUsage(row, name, quota, text) {
   const saved = quota?.status === 'saved';
+  const slots = quotaSlots(quota?.windows);
   for (const reading of row.querySelectorAll('.usage-reading')) {
     const { period } = reading.dataset;
-    const limit = quota?.windows.find(item => item.label === usageWindows[period]);
+    const limit = slots[period === 'session' ? 0 : 1];
+    const custom = limit && limit.label !== usageWindows[period];
+    const label = limit?.label ?? usageWindows[period];
+    const usageTitle = custom ? quotaLabel(label, language === 'en') : text.usage[period];
+    const duplicate = slots[0] && slots[1] && slots[0].label === slots[1].label;
+    const suffix = limit?.slot === 'secondary' ? (language === 'en' ? 'Secondary' : '보조') :
+      (language === 'en' ? 'Primary' : '기본');
+    const usageName = duplicate && limit?.slot ? `${usageTitle} · ${suffix}` : usageTitle;
     const value = limit?.usedPercent;
     const meter = reading.querySelector('meter');
-    reading.querySelector('.usage-period').textContent = text.periods[period];
+    reading.dataset.custom = Boolean(custom);
+    reading.querySelector('.usage-period').textContent = compact
+      ? quotaLabel(label, true) : custom ? quotaLabel(label, language === 'en') : text.periods[period];
     reading.querySelector('.usage-value').textContent = value == null ? '—' : `${saved ? '~' : ''}${Math.round(value)}%`;
     const deadline = new Date(limit?.resetsAt * 1000);
     const resetTime = limit?.resetsAt > 0 && Number.isFinite(deadline.getTime())
       ? resetFormats[language].format(deadline) : limit?.resetText;
     const resetHint = resetTime ? `${text.resetTime} · ${resetTime}` : text.resetUnavailable;
-    reading.title = `${text.usage[period]}\n${resetHint}`;
+    reading.title = `${usageName}\n${resetHint}`;
     reading.dataset.saved = saved;
-    meter.setAttribute('aria-label', `${name} · ${text.usage[period]}`);
+    meter.setAttribute('aria-label', `${name} · ${usageName}`);
     meter.value = value ?? 0;
     meter.hidden = value == null;
     meter.dataset.level = value >= 90 ? 'high' : value >= 70 ? 'caution' : 'ok';
@@ -202,7 +212,7 @@ function renderCharge(text) {
     chargeDetail.removeAttribute('title');
     return;
   }
-  const target = `${names[next.provider]} · ${text.periods[next.period]}`;
+  const target = `${names[next.provider]} · ${text.periods[next.period] ?? quotaLabel(next.label, language === 'en')}`;
   chargeDetail.textContent = `${target} · ${chargeTime(next.due - now)}`;
   chargeDetail.title = `${target} · ${text.resetTime} ${resetFormats[language].format(next.due * 1000)}`;
 }

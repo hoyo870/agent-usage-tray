@@ -1,9 +1,11 @@
 """Watch local completion metadata without returning session IDs or message text."""
 
-from collections import Counter
 from contextlib import closing
 from datetime import datetime, timezone
+from hashlib import sha256
+from itertools import islice
 import json
+import logging
 import os
 from pathlib import Path
 import sqlite3
@@ -14,7 +16,7 @@ import time
 def epoch(value):
     try:
         return datetime.fromisoformat(value).timestamp()
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, OverflowError, OSError):
         return 0
 
 
@@ -38,7 +40,6 @@ def agy_databases(home):
 
 def agy_sessions(databases, cutoff):
     since = datetime.fromtimestamp(cutoff, timezone.utc).isoformat(sep=" ")
-    latest = {}
     for path in databases:
         if not path.is_file():
             continue
@@ -52,16 +53,15 @@ def agy_sessions(databases, cutoff):
                     WHERE last_user_input_time IS NOT NULL
                       AND COALESCE(nesting_depth, 0) = 0
                       AND COALESCE(parent_conversation_id, '') = ''
-                      AND (last_modified_time >= ? OR not_fully_idle = 1)
+                      AND (last_modified_time >= ? OR not_fully_idle = 1
+                           OR status = 'CASCADE_RUN_STATUS_RUNNING' OR status LIKE '%WAIT%')
                 """, (since,)).fetchall()
         except sqlite3.Error:
             continue
         for row in rows:
-            session = row["conversation_id"]
-            previous = latest.get(session)
-            if previous is None or epoch(row["last_modified_time"]) > epoch(previous["last_modified_time"]):
-                latest[session] = row
-    return latest.values()
+            if (isinstance(row["conversation_id"], str) and row["conversation_id"]
+                    and epoch(row["last_modified_time"]) > 0 and epoch(row["last_user_input_time"]) > 0):
+                yield {**dict(row), "source_dir": path.parent.name}
 
 
 def record_id(provider, record):
@@ -76,25 +76,120 @@ def record_id(provider, record):
     return None
 
 
+def transcript_start(source, size, cutoff):
+    """Locate the cold-start cutoff in timestamped append logs without relying on mtime."""
+    # Include time for records that arrive slightly out of order. Large tool payloads
+    # are crossed a block at a time until we find a usable top-level timestamp.
+    boundary = cutoff - 600
+    block_size = 64 * 1024
+    position = line_end = size
+    while position:
+        start = max(0, position - block_size)
+        source.seek(start)
+        block = source.read(position - start)
+        position = start
+        newline = len(block)
+        while (newline := block.rfind(b"\n", 0, newline)) >= 0:
+            line_start = start + newline + 1
+            length = line_end - line_start
+            line_end = line_start - 1
+            if not 0 < length <= block_size:
+                continue
+            source.seek(line_start)
+            try:
+                row = object_fields(json.loads(source.read(length)))
+            except ValueError:
+                continue
+            timestamp = epoch(row.get("timestamp"))
+            if 0 < timestamp < boundary:
+                return line_start
+    return 0
+
+
 class CompletionWatch:
-    def __init__(self, home=None, started=None):
+    def __init__(self, home=None, started=None, checkpoint=None):
         home = Path.home() if home is None else home
         self.started = time.time() if started is None else started
         self.sessions = session_sources(home)
         self.agy_dbs = agy_databases(home)
         self.offsets = {}
         self.notified = set()
+        self.pending = {}
         self.agy_active = {}
         self.lock = Lock()
+        self.checkpoint = checkpoint
+        self.last_checkpoint = None
+        if checkpoint:
+            self.restore()
 
-    def poll(self):
+    def restore(self):
+        try:
+            raw = self.checkpoint.read_text(encoding="utf-8")
+            state = json.loads(raw)
+            if not isinstance(state, dict) or state.get("started") != self.started:
+                return
+            offsets = {Path(path): (tuple(identity), offset) for path, identity, offset in state["offsets"]}
+            active = {(session, source): turn for session, source, turn in state["agy_active"]}
+            notified = set(state["notified"])
+            pending = {row["id"]: row for row in state["pending"]}
+            if any(type(offset) is not int or offset < -1 for _, offset in offsets.values()):
+                return
+            if any(not isinstance(event_id, str) for event_id in notified | pending.keys()):
+                return
+        except (OSError, ValueError, TypeError, KeyError):
+            return
+        self.offsets, self.agy_active, self.notified, self.pending = offsets, active, notified, pending
+        self.last_checkpoint = raw
+
+    def save(self):
+        if not self.checkpoint:
+            return
         with self.lock:
-            counts = Counter()
-            for provider, (root, pattern) in self.sessions.items():
-                for path in root.glob(pattern):
-                    counts[provider] += self.session_completions(provider, path)
-            counts["agy"] = self.agy_completions()
-            return {provider: count for provider, count in counts.items() if count}
+            pending = list(self.pending.values())
+        state = json.dumps({"started": self.started, "notified": sorted(self.notified), "pending": pending,
+                            "offsets": [(str(path), *position) for path, position in self.offsets.items()],
+                            "agy_active": [(*key, turn) for key, turn in self.agy_active.items()]})
+        if state != self.last_checkpoint:
+            temporary = self.checkpoint.with_suffix(".tmp")
+            temporary.write_text(state, encoding="utf-8")
+            temporary.replace(self.checkpoint)
+            self.last_checkpoint = state
+
+    def scan(self):
+        before = self.agy_active.copy()
+        completions = self.agy_completions()
+        if completions or before != self.agy_active:
+            self.save()
+        paths = set()
+        for provider, (root, pattern) in self.sessions.items():
+            for path in root.glob(pattern):
+                paths.add(path)
+                self.session_completions(provider, path)
+        self.offsets = {path: position for path, position in self.offsets.items() if path in paths}
+        self.save()
+
+    def run(self, stopped):
+        while not stopped.is_set():
+            try:
+                self.scan()
+            except Exception as error:
+                logging.warning("Completion scan will retry (%s)", type(error).__name__)
+            stopped.wait(5)
+
+    def publish(self, key):
+        event_id = sha256(json.dumps([str(part) for part in key]).encode("utf-8")).hexdigest()
+        if event_id in self.notified:
+            return False
+        self.notified.add(event_id)
+        with self.lock:
+            self.pending[event_id] = {"id": event_id, "provider": key[0]}
+        return True
+
+    def events(self, acknowledged):
+        with self.lock:
+            for event_id in acknowledged:
+                self.pending.pop(event_id, None)
+            return list(islice(self.pending.values(), 128))
 
     def session_completions(self, provider, path):
         count = 0
@@ -117,12 +212,8 @@ class CompletionWatch:
                     except (ValueError, AttributeError):
                         pass
                 if offset is None:
-                    offset = max(0, info.st_size - 1024 * 1024)
-                    source.seek(offset)
-                    if offset:
-                        source.readline()
-                else:
-                    source.seek(offset)
+                    offset = transcript_start(source, info.st_size, self.started)
+                source.seek(offset)
                 marker = b'"task_complete"' if provider == "codex" else b'"end_turn"'
                 while line := source.readline():
                     if not line.endswith(b"\n"):
@@ -135,10 +226,8 @@ class CompletionWatch:
                         turn = record_id(provider, record)
                     except (ValueError, AttributeError):
                         continue
-                    key = provider, path, turn
-                    if isinstance(turn, str) and turn and key not in self.notified and epoch(record.get("timestamp")) >= self.started:
-                        self.notified.add(key)
-                        count += 1
+                    if isinstance(turn, str) and turn and epoch(record.get("timestamp")) >= self.started:
+                        count += self.publish((provider, path, turn))
         except OSError:
             return count
         return count
@@ -146,18 +235,20 @@ class CompletionWatch:
     def agy_completions(self):
         count = 0
         for row in agy_sessions(self.agy_dbs, self.started):
-            session, status, turn = row["conversation_id"], row["status"], row["last_user_input_time"]
+            session, status, turn = row["conversation_id"], row["status"], epoch(row["last_user_input_time"])
+            source = session, row["source_dir"]
             if row["killed"]:
-                self.agy_active.pop(session, None)
+                self.agy_active.pop(source, None)
             elif row["not_fully_idle"] or status == "CASCADE_RUN_STATUS_RUNNING":
-                self.agy_active[session] = turn
+                self.agy_active[source] = turn
             elif status == "CASCADE_RUN_STATUS_IDLE":
-                observed_turn = self.agy_active.pop(session, None)
-                progressed = (row["step_count"] or 0) > (row["last_user_input_step_index"] or 0) + 1
-                key = "agy", session, turn
-                started_during_watch = epoch(turn) >= self.started
-                if ((turn == observed_turn or started_during_watch) and key not in self.notified and progressed
+                steps = row["step_count"]
+                input_index = row["last_user_input_step_index"]
+                if type(steps) is not int or type(input_index) is not int or input_index < 0:
+                    continue
+                observed_turn = self.agy_active.get(source)
+                if ((turn == observed_turn or turn >= self.started) and steps > input_index + 1
                         and epoch(row["last_modified_time"]) >= self.started):
-                    self.notified.add(key)
-                    count += 1
+                    count += self.publish(("agy", session, turn))
+                self.agy_active.pop(source, None)
         return count

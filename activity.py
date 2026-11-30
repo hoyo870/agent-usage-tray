@@ -1,5 +1,6 @@
 """Read the current task from local agent metadata for the mini widget."""
 
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -7,6 +8,7 @@ from threading import Lock
 import time
 
 from completions import agy_databases, agy_sessions, epoch, object_fields, session_sources
+import desktop_agents
 
 
 LOOK_BACK = 30 * 60
@@ -113,15 +115,29 @@ def session_activity(path, provider, titles):
 
 
 def read_agy(databases, cutoff):
-    result = []
+    result = {}
+    running = None
     for row in agy_sessions(databases, cutoff):
-        status = row["status"] or ""
+        status = row["status"] if isinstance(row["status"], str) else ""
         state = "idle" if row["killed"] else "waiting" if "WAIT" in status else (
             "working" if row["not_fully_idle"] or status == "CASCADE_RUN_STATUS_RUNNING" else "done"
         )
-        result.append({"state": state, "title": line_title(row["title"]), "at": epoch(row["last_modified_time"]),
-                       "live": state in ("working", "waiting")})
-    return result
+        modified = epoch(row["last_modified_time"])
+        live = state in ("working", "waiting")
+        if live:
+            if running is None:
+                running = agy_process_starts()
+            kind = "cli" if row["source_dir"] == "antigravity-cli" else "desktop"
+            starts = running.get(kind)
+            if starts is None:
+                live = False
+            elif not any(start <= modified for start in starts):
+                continue
+        session = row["conversation_id"]
+        previous = result.get(session)
+        if previous is None or (modified, live) > (previous["at"], previous["live"]):
+            result[session] = {"state": state, "title": line_title(row["title"]), "at": modified, "live": live}
+    return list(result.values())
 
 
 def windows_process_started(pid):
@@ -147,6 +163,45 @@ def windows_process_started(pid):
     finally:
         kernel.CloseHandle(handle)
     return None
+
+
+def agy_process_starts():
+    desktop = {"antigravity", "antigravity ide", "google antigravity", "google antigravity ide"}
+    result = {"cli": [], "desktop": []}
+    if os.name == "nt":
+        processes = desktop_agents.windows_session_processes()
+        if processes is None:
+            return {}
+        uncertain = set()
+        for name, pid in processes:
+            if name != "agy" and name not in desktop:
+                continue
+            kind = "cli" if name == "agy" else "desktop"
+            started = windows_process_started(pid)
+            if started:
+                result[kind].append(started / 10_000_000 - 11_644_473_600)
+            else:
+                uncertain.add(kind)
+        for kind in uncertain:
+            if not result[kind]:
+                result.pop(kind)
+    else:
+        output = desktop_agents.run(["/bin/ps", "-ax", "-o", "lstart=,comm="], env={**os.environ, "LC_ALL": "C"})
+        if output is None:
+            return {}
+        for line in output.splitlines():
+            parts = line.split(None, 5)
+            if len(parts) != 6:
+                continue
+            name = Path(parts[-1]).name.casefold()
+            if name != "agy" and name not in desktop:
+                continue
+            try:
+                started = datetime.strptime(" ".join(parts[:5]), "%a %b %d %H:%M:%S %Y").timestamp()
+            except ValueError:
+                continue
+            result["cli" if name == "agy" else "desktop"].append(started)
+    return result
 
 
 def read_claude_active(sessions):

@@ -156,7 +156,7 @@ def build_windows_installer(compiler, bundle, output, stage):
     print(f"Built {out}", flush=True)
 
 
-def build(target, cache, output, collector, signer, resource_editor, installer, mac_pkg):
+def build(target, cache, output, collector, signer, resource_editor, installer, mac_pkg, update_signer):
     windows = target.startswith("windows-")
     electron, python = release_files(cache, target)
     with tempfile.TemporaryDirectory(prefix=f"usage-tray-{target}-") as staging:
@@ -181,8 +181,12 @@ def build(target, cache, output, collector, signer, resource_editor, installer, 
 
         app = resources / "app"
         app.mkdir()
-        for name in ("main.js", "package.json", "mini-preload.js", "quota-resets.js"):
+        for name in ("main.js", "package.json", "mini-preload.js", "quota-resets.js", "updates.js"):
             shutil.copy2(HERE / name, app)
+        if windows:
+            shutil.copy2(HERE / "update-worker.py", app)
+            if update_signer:
+                (app / "update-signer.txt").write_text(update_signer.lower(), encoding="ascii")
         for name in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
             shutil.copy2(ROOT / name, app)
         (app / "assets").mkdir()
@@ -228,16 +232,20 @@ def main():
     parser.add_argument("--signer", type=Path)
     parser.add_argument("--resource-editor", type=Path)
     parser.add_argument("--installer", type=Path, help="Windows makensis.exe to build the setup wizard")
+    parser.add_argument("--update-signer-sha256", help="SHA-256 fingerprint of the trusted Windows installer certificate")
     parser.add_argument("--mac-pkg", action="store_true", help="Build a native macOS package using pkgbuild")
     parser.add_argument("--download-only", action="store_true")
     args = parser.parse_args()
+    fingerprint = args.update_signer_sha256
+    if fingerprint is not None and (len(fingerprint) != 64 or any(c not in "0123456789abcdefABCDEF" for c in fingerprint)):
+        parser.error("--update-signer-sha256 must be a 64-digit hex fingerprint")
     args.cache.mkdir(parents=True, exist_ok=True)
     if args.download_only:
         release_files(args.cache, args.target)
     else:
         args.output.mkdir(parents=True, exist_ok=True)
         build(args.target, args.cache, args.output, args.collectors, args.signer, args.resource_editor,
-              args.installer, args.mac_pkg)
+              args.installer, args.mac_pkg, fingerprint)
 
 
 if __name__ == "__main__":

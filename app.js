@@ -57,17 +57,20 @@ function textElement(tag, className, text) {
   return node;
 }
 
-function makeQuota({ label, usedPercent, resetsAt, resetText }) {
+function makeQuota({ label, usedPercent, resetsAt, resetText, slot }, duplicateLabel) {
   const row = template.content.firstElementChild.cloneNode(true);
   const meter = row.querySelector('meter');
-  row.querySelector('.quota-label').textContent = display(label);
+  const title = english ? (englishData[label] ?? quotaLabel(label, true)) : label;
+  const suffix = slot === 'secondary' ? (english ? 'Secondary' : '보조') : (english ? 'Primary' : '기본');
+  row.querySelector('.quota-label').textContent = duplicateLabel && slot ? `${title} · ${suffix}` : title;
   row.querySelector('.quota-value').textContent = `${numberFormat.format(usedPercent)}%`;
   meter.value = usedPercent;
   meter.setAttribute('aria-label', english ? `${display(label)} usage` : `${label} 한도 사용률`);
   const remaining = numberFormat.format(100 - usedPercent);
   row.querySelector('.quota-remaining').textContent = english ? `${remaining}% remaining` : `남음 ${remaining}%`;
-  const reset = resetText || (resetsAt ? dateFormat.format(resetsAt * 1000) : '');
-  const expired = resetsAt && resetsAt * 1000 <= Date.now();
+  const dated = validResetTime(resetsAt);
+  const reset = resetText || (dated ? dateFormat.format(resetsAt * 1000) : '');
+  const expired = dated && resetsAt * 1000 <= Date.now();
   row.querySelector('.quota-reset').textContent = expired ? text.pastReset :
     reset ? (english ? `Resets ${reset}` : `${reset} 초기화`) : text.noReset;
   row.classList.toggle('near-limit', usedPercent >= 90);
@@ -106,7 +109,9 @@ function render(snapshot) {
 
     const quotas = document.createElement('div');
     quotas.className = 'quota-list';
-    for (const row of data.windows) quotas.append(makeQuota(row));
+    for (const row of data.windows) {
+      quotas.append(makeQuota(row, data.windows.some(other => other !== row && other.label === row.label)));
+    }
     if (quotas.childElementCount) body.append(quotas);
 
     if (provider === 'agy' && data.scope) {

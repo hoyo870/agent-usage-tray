@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Menu, Notification, Tray, ipcMain, nativeImage, powerMonitor, screen, shell } = require('electron');
+const { app, BrowserWindow, Menu, Notification, Tray, dialog, ipcMain, nativeImage, powerMonitor, screen, shell } = require('electron');
 const { execFile, spawn } = require('node:child_process');
 const { randomBytes } = require('node:crypto');
 const fs = require('node:fs');
@@ -6,12 +6,14 @@ const os = require('node:os');
 const path = require('node:path');
 const readline = require('node:readline');
 const { promisify } = require('node:util');
-const { createQuotaResetTracker } = require('./quota-resets');
+const { createQuotaResetTracker, quotaLabel, quotaSlots } = require('./quota-resets');
+const { checkForUpdate, downloadUpdate, verifyInstaller } = require('./updates');
 
 const NAME = 'AI Usage Tray';
 const USAGE_REFRESH_OPTIONS = [1, 3, 5, 10];
 const DEFAULT_USAGE_REFRESH_MINUTES = 5;
 const COMPLETION_INTERVAL = 5000;
+const UPDATE_CHECK_INTERVAL = 60 * 60_000;
 const MINI_WIDTH = 270;
 const MINI_HEIGHT = { full: 388, compact: 230 };
 const MAC = process.platform === 'darwin';
@@ -24,6 +26,7 @@ const PROVIDERS = [
 const providerKeys = new Set(PROVIDERS.map(provider => provider.key));
 const runFile = promisify(execFile);
 const dashboardToken = randomBytes(32).toString('hex');
+const completionSince = String(Date.now() / 1000);
 const dateFormats = Object.fromEntries(['ko', 'en'].map(language =>
   [language, new Intl.DateTimeFormat(language, { hour: 'numeric', minute: '2-digit' })]));
 const englishMinutes = value => `${value} ${value === 1 ? 'minute' : 'minutes'}`;
@@ -35,6 +38,11 @@ const trayCopy = {
     refreshInterval: '한도 조회 간격', minutes: value => `${value}분`,
     refresh: '지금 새로고침', mini: '미니 위젯', dashboard: '대시보드 열기', notifications: '완료 알림',
     startup: '로그인 시 자동 실행', language: '표시 언어', quit: '종료',
+    appVersion: version => `현재 버전 v${version}`,
+    updateCheck: '앱 업데이트 확인', updateReady: tag => `앱 업데이트 ${tag}`, updateBusy: '업데이트 확인 또는 다운로드 중',
+    updateCurrent: '최신 버전을 사용 중입니다.', updateInstall: '다운로드 및 설치', updateCancel: '나중에',
+    updatePrompt: '설치가 완료되면 AI Usage Tray가 다시 열립니다.', updateError: '업데이트를 진행하지 못했습니다.',
+    updateManual: 'GitHub에서 보기', updateUnsigned: '이 설치본은 앱에서 게시자 서명을 확인할 수 없습니다. GitHub 릴리스 페이지에서 직접 설치할 수 있습니다.',
     count: (name, count) => `${name} ${count}건`,
     last: (time, labels) => `최근 완료 ${time} · ${labels}`,
     completed: labels => `${labels} 답변 완료`, notice: '새 답변을 확인해 주세요.',
@@ -47,6 +55,11 @@ const trayCopy = {
     refreshInterval: 'Usage refresh interval', minutes: englishMinutes,
     refresh: 'Refresh now', mini: 'Mini widget', dashboard: 'Open dashboard', notifications: 'Completion alerts',
     startup: 'Launch at login', language: 'Language', quit: 'Quit',
+    appVersion: version => `Current version v${version}`,
+    updateCheck: 'Check for app updates', updateReady: tag => `Update available · ${tag}`, updateBusy: 'Checking or downloading update',
+    updateCurrent: 'You have the latest version.', updateInstall: 'Download and install', updateCancel: 'Later',
+    updatePrompt: 'AI Usage Tray will reopen after setup.', updateError: 'Could not complete the update.',
+    updateManual: 'View on GitHub', updateUnsigned: 'The publisher signature could not be verified. You can install manually from the GitHub release page.',
     count: (name, count) => `${name} (${count})`,
     last: (time, labels) => `Last completed ${time} · ${labels}`,
     completed: labels => `${labels} finished`, notice: 'Open the agent to review the latest reply.',
@@ -56,6 +69,8 @@ const dashboard = app.isPackaged ? path.join(process.resourcesPath, 'dashboard')
 const python = app.isPackaged
   ? path.join(process.resourcesPath, 'python', ...(WINDOWS ? ['python.exe'] : ['bin', 'python3']))
   : (process.env.AI_USAGE_TRAY_PYTHON || (WINDOWS ? 'python.exe' : 'python3'));
+const updateReadyFile = process.env.AI_USAGE_TRAY_UPDATE_READY;
+delete process.env.AI_USAGE_TRAY_UPDATE_READY;
 
 let tray;
 let child;
@@ -66,6 +81,7 @@ let usage;
 let refreshPromise;
 let polling = false;
 let stopping = false;
+let waitingForBackend = false;
 let connectionLost = false;
 let notifications = true;
 let lastCompletion;
@@ -73,11 +89,17 @@ let currentNotification;
 let usageTimer;
 let usageRefreshMinutes = DEFAULT_USAGE_REFRESH_MINUTES;
 let completionTimer;
+let updateTimer;
+let initialUpdateTimer;
+let updateInProgress = false;
+let availableUpdate;
 let miniWindow;
 let miniVisible = true;
 let miniLanguage;
 let miniCompact = false;
 const pendingCompletions = new Set();
+const deliveredCompletions = new Set();
+let completionAcknowledgments = [];
 const observeQuotaResets = createQuotaResetTracker();
 const pendingQuotaResets = new Map();
 let resetNoticeId = 0;
@@ -109,7 +131,7 @@ function startBackend() {
   fs.mkdirSync(cacheDirectory, { recursive: true });
   return new Promise((resolve, reject) => {
     const processHandle = spawn(python, ['-I', '-B', path.join(dashboard, 'server.py'), '--port', previousPort,
-      '--watch-parent', '--cache', path.join(cacheDirectory, 'usage-cache.json')], {
+      '--watch-parent', '--completion-since', completionSince, '--cache', path.join(cacheDirectory, 'usage-cache.json')], {
       cwd: cacheDirectory, env: { ...cliEnvironment(), AI_USAGE_TRAY_TOKEN: dashboardToken },
       windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],
     });
@@ -152,12 +174,8 @@ async function getJson(base, route, options = {}) {
   return response.json();
 }
 
-function quota(key, label) {
-  return usage?.providers?.[key]?.windows.find(row => row.label === label)?.usedPercent;
-}
-
-function reading(key, label) {
-  const value = quota(key, label);
+function reading(key, row) {
+  const value = row?.usedPercent;
   if (value == null) return '—';
   const saved = connectionLost || usage.providers[key].status === 'saved';
   return `${saved ? '~' : ''}${Math.round(value)}%`;
@@ -317,10 +335,18 @@ function renderTray() {
     const status = usage?.providers?.[key]?.status;
     if (status === 'missing') return `${name}  ${text.missing}`;
     if (status === 'unavailable') return `${name}  ${text.unavailable}`;
-    return `${name}  ${reading(key, '5시간')} / ${reading(key, '7일')}`;
+    const slots = quotaSlots(usage?.providers[key]?.windows);
+    if (slots.some((row, index) => row && row.label !== ['5시간', '7일'][index])) {
+      return `${name}  ${slots.filter(Boolean).map(row =>
+        `${quotaLabel(row.label, miniLanguage === 'en')} ${reading(key, row)}`).join(' / ')}`;
+    }
+    return `${name}  ${slots.map(row => reading(key, row)).join(' / ')}`;
   });
-  tray.setToolTip([text.tooltip, ...rows].join('\n'));
-  if (MAC) tray.setTitle(PROVIDERS.map(({ key, short }) => `${short} ${reading(key, '5시간')}`).join('  '), { fontType: 'monospacedDigit' });
+  tray.setToolTip([text.tooltip, ...rows, ...(availableUpdate ? [text.updateReady(availableUpdate.tag)] : [])].join('\n'));
+  if (MAC) tray.setTitle(PROVIDERS.map(({ key, short }) => {
+    const row = quotaSlots(usage?.providers[key]?.windows).find(Boolean);
+    return `${short} ${reading(key, row)}${row && row.label !== '5시간' ? ` ${quotaLabel(row.label, true)}` : ''}`;
+  }).join('  '), { fontType: 'monospacedDigit' });
 
   const status = refreshPromise ? text.checking : connectionLost ? text.disconnected :
     usage?.checkedAt ? text.checked(dateFormat.format(usage.checkedAt * 1000), usageRefreshMinutes) :
@@ -355,8 +381,102 @@ function renderTray() {
     const { time, counts } = lastCompletion;
     items.push({ label: text.last(dateFormat.format(time), completionLabels(counts, text)), enabled: false });
   }
+  items.push({ type: 'separator' }, { label: text.appVersion(app.getVersion()), enabled: false });
+  if (supportsUpdate()) {
+    if (updateInProgress || availableUpdate) {
+      items.push({ label: updateInProgress ? text.updateBusy : text.updateReady(availableUpdate.tag), enabled: false });
+    }
+    items.push({ label: text.updateCheck, enabled: !updateInProgress, click: () => checkUpdates(true) });
+  }
   items.push({ type: 'separator' }, { label: text.quit, click: () => app.quit() });
   tray.setContextMenu(Menu.buildFromTemplate(items));
+}
+
+function supportsUpdate() {
+  return WINDOWS && process.arch === 'x64' && app.isPackaged &&
+    fs.existsSync(path.join(path.dirname(process.execPath), 'Uninstall.exe'));
+}
+
+async function openManualUpdate(text) {
+  const choice = await dialog.showMessageBox({
+    type: 'info', title: NAME, message: text.updateReady(availableUpdate.tag), detail: text.updateUnsigned,
+    buttons: [text.updateManual, text.updateCancel], defaultId: 1, cancelId: 1,
+  });
+  if (choice.response === 0 && !stopping) await shell.openExternal(availableUpdate.release);
+}
+
+async function handOffUpdate(cache, installer, tag) {
+  const worker = path.join(cache, 'worker');
+  await fs.promises.rm(worker, { recursive: true, force: true });
+  await fs.promises.mkdir(worker, { recursive: true });
+  await fs.promises.cp(path.dirname(python), path.join(worker, 'python'), { recursive: true });
+  const script = path.join(worker, 'update-worker.py');
+  await fs.promises.copyFile(path.join(__dirname, 'update-worker.py'), script);
+  if (stopping) return;
+  await new Promise((resolve, reject) => {
+    const setup = spawn(path.join(worker, 'python', 'python.exe'), ['-I', '-B', script, String(process.pid),
+      installer, process.execPath, tag.replace(/^v/, ''), miniLanguage], {
+      detached: true, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, cwd: worker,
+    });
+    const timer = setTimeout(() => fail(new Error('Update worker startup timed out')), 10_000);
+    const fail = error => {
+      clearTimeout(timer);
+      setup.kill();
+      reject(error);
+    };
+    setup.once('error', fail);
+    const onExit = code => fail(new Error(`Update worker exited (${code})`));
+    setup.once('exit', onExit);
+    readline.createInterface({ input: setup.stdout }).once('line', line => {
+      if (line !== 'ready') return fail(new Error('Update worker did not initialize'));
+      clearTimeout(timer);
+      setup.removeListener('exit', onExit);
+      setup.stdout.destroy();
+      setup.unref();
+      resolve();
+    });
+  });
+  app.quit();
+}
+
+async function checkUpdates(interactive = false) {
+  if (stopping || updateInProgress || !supportsUpdate()) return;
+  const text = trayCopy[miniLanguage];
+  const cache = path.join(app.getPath('userData'), 'updates');
+  updateInProgress = true;
+  renderTray();
+  try {
+    availableUpdate = await checkForUpdate(app.getVersion());
+    if (stopping || !interactive) return;
+    if (!availableUpdate) {
+      await dialog.showMessageBox({ type: 'info', title: NAME, message: text.updateCurrent });
+      return;
+    }
+    const signer = (await fs.promises.readFile(path.join(__dirname, 'update-signer.txt'), 'utf8')
+      .catch(error => { if (error.code !== 'ENOENT') throw error; return ''; })).trim().toLowerCase();
+    if (!signer) return await openManualUpdate(text);
+    const choice = await dialog.showMessageBox({
+      type: 'question', title: NAME, message: text.updateReady(availableUpdate.tag), detail: text.updatePrompt,
+      buttons: [text.updateInstall, text.updateCancel], defaultId: 1, cancelId: 1,
+    });
+    if (choice.response !== 0 || stopping) return;
+    const installer = await downloadUpdate(availableUpdate, cache);
+    if (stopping) return;
+    if (!await verifyInstaller(installer, availableUpdate.tag, signer)) {
+      await fs.promises.rm(installer, { force: true });
+      if (!stopping) await openManualUpdate(text);
+      return;
+    }
+    await handOffUpdate(cache, installer, availableUpdate.tag);
+  } catch (error) {
+    console.error('App update:', error.message);
+    if (interactive && !stopping) {
+      await dialog.showMessageBox({ type: 'error', title: NAME, message: text.updateError });
+    }
+  } finally {
+    updateInProgress = false;
+    renderTray();
+  }
 }
 
 function scheduleUsageRefresh() {
@@ -431,15 +551,23 @@ async function pollCompletions() {
   if (stopping || polling) return;
   polling = true;
   try {
-    if (miniVisible && miniWindow && miniWindow.webContents.getURL().split('#', 1)[0] !== `${origin}/mini`) {
+    const base = await backend();
+    if (miniVisible && (!miniWindow || miniWindow.webContents.getURL().split('#', 1)[0] !== `${base}/mini`)) {
       await setMiniVisible(true, false);
     }
-    if (!origin) return;
     const headers = {
       'X-Usage-Tray-Token': dashboardToken, 'X-Dashboard-Pending': pendingCompletions.size ? '1' : '0',
+      'X-Dashboard-Ack': completionAcknowledgments.join(','),
     };
-    const { counts, foreground, usageCheckedAt } = await getJson(origin, '/api/completions', { headers });
+    const { events, foreground, usageCheckedAt } = await getJson(base, '/api/completions', { headers });
     if (stopping) return;
+    const counts = {};
+    for (const { id, provider } of events) {
+      if (!providerKeys.has(provider) || deliveredCompletions.has(id)) continue;
+      deliveredCompletions.add(id);
+      counts[provider] = (counts[provider] ?? 0) + 1;
+    }
+    completionAcknowledgments = events.map(event => event.id);
     let changed = pendingCompletions.delete(foreground);
     for (const { key } of PROVIDERS) {
       if (counts[key] > 0 && key !== foreground && !pendingCompletions.has(key)) {
@@ -525,21 +653,36 @@ if (!app.requestSingleInstanceLock()) {
     }
     scheduleUsageRefresh();
     completionTimer = setInterval(pollCompletions, COMPLETION_INTERVAL);
+    if (supportsUpdate()) {
+      initialUpdateTimer = setTimeout(() => checkUpdates(), 20_000);
+      updateTimer = setInterval(() => checkUpdates(), UPDATE_CHECK_INTERVAL);
+    }
     powerMonitor.on('resume', refresh);
     refresh();
     if (miniVisible) void setMiniVisible(true, false);
+    if (WINDOWS && updateReadyFile === path.join(app.getPath('userData'), 'updates', 'worker', 'app-ready')) {
+      fs.writeFileSync(updateReadyFile, app.getVersion(), { encoding: 'ascii' });
+    }
   });
   app.on('before-quit', event => {
+    if (waitingForBackend) {
+      event.preventDefault();
+      return;
+    }
     if (stopping) return;
     stopping = true;
     clearInterval(usageTimer);
     clearInterval(completionTimer);
+    clearInterval(updateTimer);
+    clearTimeout(initialUpdateTimer);
     const backendProcess = child;
     if (!backendProcess?.pid || backendProcess.exitCode !== null || backendProcess.signalCode !== null) return;
     event.preventDefault();
+    waitingForBackend = true;
     const deadline = setTimeout(() => backendProcess.kill(), 2500);
     backendProcess.once('exit', () => {
       clearTimeout(deadline);
+      waitingForBackend = false;
       app.quit();
     });
     backendProcess.stdin.end();

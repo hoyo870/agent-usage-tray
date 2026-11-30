@@ -116,16 +116,34 @@ def codex_from_sessions():
     return best
 
 
+def codex_windows(limits, live):
+    if not isinstance(limits, dict):
+        return []
+    used, duration, reset = ("usedPercent", "windowDurationMins", "resetsAt") if live else (
+        "used_percent", "window_minutes", "resets_at"
+    )
+    return [{**window(row[used], row.get(duration), row.get(reset)), "slot": key}
+            for key in ("primary", "secondary") if isinstance(row := limits.get(key), dict)
+            and type(row.get(used)) in (int, float)]
+
+
+def codex_legacy_windows(out):
+    for key, minutes in (("five", 300), ("week", 10080)):
+        out[key] = next((row for row in out["limits"] if row["windowMinutes"] == minutes), None)
+
+
 def collect_codex(live=True):
     out = {"tool": "Codex", "source": None, "error": None}
     if live:
         try:
             res = codex_live()
             rl = res["rateLimits"]
-            out.update(source="app-server(실시간)", capturedAt=now(), plan=rl.get("planType"),
-                       five=window(rl["primary"]["usedPercent"], rl["primary"]["windowDurationMins"], rl["primary"]["resetsAt"]),
-                       week=window(rl["secondary"]["usedPercent"], rl["secondary"]["windowDurationMins"], rl["secondary"]["resetsAt"]),
+            limits = codex_windows(rl, live=True)
+            if not limits:
+                raise ValueError("No Codex usage windows")
+            out.update(source="app-server(실시간)", capturedAt=now(), plan=rl.get("planType"), limits=limits,
                        credits=rl.get("credits"), limitReached=rl.get("rateLimitReachedType"), ordinaryUsageAllowed=res.get("ordinaryUsageAllowed"))
+            codex_legacy_windows(out)
             return out
         except Exception as e:
             out["error"] = f"실시간 조회 실패: {e}"
@@ -136,9 +154,9 @@ def collect_codex(live=True):
             import datetime
             captured = int(datetime.datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp())
             out.update(source="세션 기록(마지막 사용 시점)", capturedAt=captured, plan=rl.get("plan_type"),
-                       five=window(rl["primary"]["used_percent"], rl["primary"]["window_minutes"], rl["primary"]["resets_at"]),
-                       week=window(rl["secondary"]["used_percent"], rl["secondary"]["window_minutes"], rl["secondary"]["resets_at"]),
+                       limits=codex_windows(rl, live=False),
                        credits=rl.get("credits"), limitReached=rl.get("rate_limit_reached_type"))
+            codex_legacy_windows(out)
     except Exception as e:
         out["error"] = (out["error"] or "") + f" / 세션 기록 읽기 실패: {e}"
     return out
