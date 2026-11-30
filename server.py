@@ -1,6 +1,7 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from hmac import compare_digest
 import json
 import math
 import os
@@ -182,11 +183,14 @@ def codex_card(data, live):
 
 
 def agy_card(data, live):
-    model = data.get("model")
+    model = data.get("model") if isinstance(data.get("model"), str) else None
     model_name = (model or "").partition(" (")[0].lower()
     labels = {"Gemini Models": "Gemini 모델", "Claude and GPT models": "Claude · GPT 모델"}
     groups = {}
-    for group in data.get("groups", []):
+    recorded_groups = data.get("groups")
+    for group in recorded_groups if isinstance(recorded_groups, list) else ():
+        if not isinstance(group, dict) or not isinstance(group.get("name"), str):
+            continue
         name = group["name"]
         limits = windows(group)
         if limits:
@@ -196,6 +200,11 @@ def agy_card(data, live):
         key = "Gemini Models"
     elif not key and model_name.startswith(("claude ", "gpt")):
         key = "Claude and GPT models"
+    if key not in groups:
+        # Prefer the standard Gemini group, then a group with the most complete meters.
+        key = "Gemini Models" if "Gemini Models" in groups else max(
+            sorted(groups), key=lambda name: len(groups[name]["windows"]), default=None
+        )
     main = groups.get(key, {})
     return {"status": "live" if live else "saved", "capturedAt": data.get("capturedAt"),
             "windows": main.get("windows", []), "groups": list(groups.values()), "model": model,
@@ -302,6 +311,7 @@ def initial_snapshot(cache):
     if not isinstance(selection, dict):
         selection = None
     sibling = read_json(WORKSPACE / ".mrmak" / "agent-usage" / "snapshot.json")
+    sibling = {key: value for key, value in sibling.items() if isinstance(value, dict)}
     claude = workspace_usage.collect_claude() if workspace_usage else sibling.get("claude", {})
     old = {
         "claude": claude_saved(claude),
@@ -399,6 +409,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
     def valid_host(self):
         return self.headers.get("Host") == f"{HOST}:{self.server.server_port}"
 
+    def tray_request(self):
+        supplied = self.headers.get("X-Usage-Tray-Token", "").encode("utf-8")
+        return bool(self.server.tray_token and compare_digest(supplied, self.server.tray_token))
+
     def do_GET(self):
         if not self.valid_host():
             self.send_error(403)
@@ -406,12 +420,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.send_json({"app": "agent-usage-dashboard"})
         elif self.path == "/api/usage":
             self.send_json(self.server.usage.page_snapshot())
-        elif self.path == "/api/completions" and self.server.completions and self.headers.get("X-Dashboard-Client") == "tray":
+        elif self.path in ("/api/completions", "/api/activity") and not self.tray_request():
+            self.send_error(403)
+        elif self.path == "/api/completions" and self.server.completions:
             counts = self.server.completions.poll()
             track_foreground = counts or self.headers.get("X-Dashboard-Pending") == "1"
             self.send_json({"counts": counts, "foreground": self.server.foreground() if track_foreground else None,
                             "usageCheckedAt": self.server.usage.snapshot["checkedAt"]})
-        elif self.path == "/api/activity" and self.server.activity and self.headers.get("X-Dashboard-Client") == "mini":
+        elif self.path == "/api/activity" and self.server.activity:
             quota = self.server.usage.page_snapshot()
             self.send_json({"activity": self.server.activity.snapshot(), "usage": quota["providers"],
                             "checkedAt": quota["checkedAt"]})
@@ -451,22 +467,27 @@ def main():
     parser.add_argument("--cache", type=Path, default=CACHE)
     parser.add_argument("--watch-parent", action="store_true")
     args = parser.parse_args()
+    token = os.environ.pop("AI_USAGE_TRAY_TOKEN", "").encode("utf-8")
     url = HOST_URL if args.port == 8765 else f"http://{HOST}:{args.port}"
     try:
         server = DashboardServer((HOST, args.port), DashboardHandler)
     except OSError as error:
-        try:
-            with urlopen(f"{url}/api/health", timeout=2) as response:
-                running = json.load(response).get("app") == "agent-usage-dashboard"
-        except (OSError, URLError, ValueError):
-            running = False
-        if not running:
-            parser.exit(1, f"Could not start the dashboard at {url}: {error}\n")
-        if args.open:
-            webbrowser.open(f"{url}/")
-        return
+        if args.watch_parent and args.port:
+            server = DashboardServer((HOST, 0), DashboardHandler)
+        else:
+            try:
+                with urlopen(f"{url}/api/health", timeout=2) as response:
+                    running = json.load(response).get("app") == "agent-usage-dashboard"
+            except (OSError, URLError, ValueError):
+                running = False
+            if not running:
+                parser.exit(1, f"Could not start the dashboard at {url}: {error}\n")
+            if args.open:
+                webbrowser.open(f"{url}/")
+            return
 
     with server:
+        server.tray_token = token if args.watch_parent else b""
         server.completions = None
         server.activity = None
         if args.watch_parent and os.name == "nt" and workspace_usage:

@@ -1,5 +1,6 @@
 const { app, BrowserWindow, Menu, Notification, Tray, ipcMain, nativeImage, powerMonitor, screen, shell } = require('electron');
 const { execFile, spawn } = require('node:child_process');
+const { randomBytes } = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -9,7 +10,7 @@ const { createQuotaResetTracker } = require('./quota-resets');
 
 const NAME = 'AI Usage Tray';
 const USAGE_REFRESH_OPTIONS = [1, 3, 5, 10];
-const DEFAULT_USAGE_REFRESH_MINUTES = 10;
+const DEFAULT_USAGE_REFRESH_MINUTES = 5;
 const COMPLETION_INTERVAL = 5000;
 const MINI_WIDTH = 270;
 const MINI_HEIGHT = { full: 388, compact: 230 };
@@ -22,6 +23,7 @@ const PROVIDERS = [
 ];
 const providerKeys = new Set(PROVIDERS.map(provider => provider.key));
 const runFile = promisify(execFile);
+const dashboardToken = randomBytes(32).toString('hex');
 const dateFormats = Object.fromEntries(['ko', 'en'].map(language =>
   [language, new Intl.DateTimeFormat(language, { hour: 'numeric', minute: '2-digit' })]));
 const englishMinutes = value => `${value} ${value === 1 ? 'minute' : 'minutes'}`;
@@ -59,6 +61,7 @@ let tray;
 let child;
 let starting;
 let origin;
+let previousPort = '0';
 let usage;
 let refreshPromise;
 let polling = false;
@@ -84,7 +87,19 @@ function cliEnvironment() {
   if (!MAC) return process.env;
   // Finder launches outside the interactive shell, so include the standard CLI install locations.
   const home = os.homedir();
-  const paths = [process.env.PATH, '/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin',
+  const nvm = path.join(process.env.NVM_DIR || path.join(home, '.nvm'), 'versions', 'node');
+  let nvmBins = [];
+  try {
+    nvmBins = fs.readdirSync(nvm, { withFileTypes: true })
+      .filter(entry => entry.isDirectory() && /^v\d+\.\d+\.\d+$/.test(entry.name))
+      .map(entry => entry.name)
+      .sort((a, b) => b.localeCompare(a, 'en', { numeric: true }))
+      .map(version => path.join(nvm, version, 'bin'));
+  } catch (error) {
+    if (error.code !== 'ENOENT') console.error(error.message);
+  }
+  const paths = [process.env.PATH, process.env.NVM_BIN, '/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin',
+    ...nvmBins,
     ...['.local/bin', '.npm-global/bin', '.npm/bin', '.volta/bin', '.bun/bin'].map(dir => path.join(home, dir))];
   return { ...process.env, PATH: paths.filter(Boolean).join(path.delimiter) };
 }
@@ -93,9 +108,10 @@ function startBackend() {
   const cacheDirectory = app.getPath('userData');
   fs.mkdirSync(cacheDirectory, { recursive: true });
   return new Promise((resolve, reject) => {
-    const processHandle = spawn(python, ['-I', '-B', path.join(dashboard, 'server.py'), '--port', '0',
+    const processHandle = spawn(python, ['-I', '-B', path.join(dashboard, 'server.py'), '--port', previousPort,
       '--watch-parent', '--cache', path.join(cacheDirectory, 'usage-cache.json')], {
-      cwd: cacheDirectory, env: cliEnvironment(), windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],
+      cwd: cacheDirectory, env: { ...cliEnvironment(), AI_USAGE_TRAY_TOKEN: dashboardToken },
+      windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],
     });
     child = processHandle;
     const timer = setTimeout(() => {
@@ -118,6 +134,7 @@ function startBackend() {
       if (!match) return;
       clearTimeout(timer);
       origin = match[1];
+      previousPort = new URL(origin).port;
       resolve(origin);
     });
   });
@@ -153,7 +170,8 @@ function preferencesPath() {
 function savePreferences() {
   try {
     const preferences = {
-      miniVisible, miniLanguage, miniCompact, usageRefreshMinutes, pendingCompletions: [...pendingCompletions],
+      miniVisible, miniLanguage, miniCompact, usageRefreshMinutes, notifications,
+      pendingCompletions: [...pendingCompletions],
     };
     const file = preferencesPath();
     fs.writeFileSync(`${file}.tmp`, JSON.stringify(preferences), 'utf8');
@@ -322,7 +340,10 @@ function renderTray() {
       { label: '한국어', type: 'radio', checked: miniLanguage === 'ko', click: () => setTrayLanguage('ko') },
       { label: 'English', type: 'radio', checked: miniLanguage === 'en', click: () => setTrayLanguage('en') },
     ] },
-    { label: text.notifications, type: 'checkbox', checked: notifications, click: item => { notifications = item.checked; } },
+    { label: text.notifications, type: 'checkbox', checked: notifications, click: item => {
+      notifications = item.checked;
+      savePreferences();
+    } },
     { label: text.startup, type: 'checkbox', checked: launchAtLogin(),
       enabled: app.isPackaged && (MAC || WINDOWS), click: item => {
         try { app.setLoginItemSettings({ ...loginOptions(), openAtLogin: item.checked }); }
@@ -407,10 +428,16 @@ function showCompletions(counts) {
 }
 
 async function pollCompletions() {
-  if (!origin || stopping || polling) return;
+  if (stopping || polling) return;
   polling = true;
   try {
-    const headers = { 'X-Dashboard-Client': 'tray', 'X-Dashboard-Pending': pendingCompletions.size ? '1' : '0' };
+    if (miniVisible && miniWindow && miniWindow.webContents.getURL().split('#', 1)[0] !== `${origin}/mini`) {
+      await setMiniVisible(true, false);
+    }
+    if (!origin) return;
+    const headers = {
+      'X-Usage-Tray-Token': dashboardToken, 'X-Dashboard-Pending': pendingCompletions.size ? '1' : '0',
+    };
     const { counts, foreground, usageCheckedAt } = await getJson(origin, '/api/completions', { headers });
     if (stopping) return;
     let changed = pendingCompletions.delete(foreground);
@@ -451,6 +478,7 @@ if (!app.requestSingleInstanceLock()) {
       const preferences = JSON.parse(fs.readFileSync(preferencesPath(), 'utf8'));
       miniVisible = preferences.miniVisible !== false;
       miniCompact = preferences.miniCompact === true;
+      notifications = preferences.notifications !== false;
       if (preferences.miniLanguage === 'ko' || preferences.miniLanguage === 'en') miniLanguage = preferences.miniLanguage;
       if (USAGE_REFRESH_OPTIONS.includes(preferences.usageRefreshMinutes)) {
         usageRefreshMinutes = preferences.usageRefreshMinutes;
@@ -471,6 +499,10 @@ if (!app.requestSingleInstanceLock()) {
     });
     ipcMain.on('usage-mini:dashboard', event => {
       if (event.sender === miniWindow?.webContents) void openDashboard();
+    });
+    ipcMain.handle('usage-mini:activity', async event => {
+      if (event.sender !== miniWindow?.webContents || !origin) return null;
+      return getJson(origin, '/api/activity', { headers: { 'X-Usage-Tray-Token': dashboardToken } });
     });
     ipcMain.on('usage-mini:reset-notice-dismissed', (event, noticeId) => {
       if (event.sender === miniWindow?.webContents && noticeId === resetNoticeId) pendingQuotaResets.clear();
@@ -497,10 +529,19 @@ if (!app.requestSingleInstanceLock()) {
     refresh();
     if (miniVisible) void setMiniVisible(true, false);
   });
-  app.on('before-quit', () => {
+  app.on('before-quit', event => {
+    if (stopping) return;
     stopping = true;
     clearInterval(usageTimer);
     clearInterval(completionTimer);
-    child?.stdin.end();
+    const backendProcess = child;
+    if (!backendProcess?.pid || backendProcess.exitCode !== null || backendProcess.signalCode !== null) return;
+    event.preventDefault();
+    const deadline = setTimeout(() => backendProcess.kill(), 2500);
+    backendProcess.once('exit', () => {
+      clearTimeout(deadline);
+      app.quit();
+    });
+    backendProcess.stdin.end();
   });
 }

@@ -92,7 +92,7 @@ def codex_live(timeout=20):
 
 
 def codex_from_sessions():
-    root = os.path.expanduser("~/.codex/sessions")
+    root = str(Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser() / "sessions")
     files = sorted(glob.glob(root + "/**/rollout-*.jsonl", recursive=True), key=os.path.getmtime, reverse=True)[:6]
     best = None
     for f in files:
@@ -194,16 +194,26 @@ def iso_epoch(s):
     return int(datetime.datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp())
 
 
+def agy_settings_path():
+    return Path.home() / ".gemini" / "antigravity-cli" / "settings.json"
+
+
 def agy_command(slash, timeout=60):
     """`agy -p /quota`처럼 슬래시 명령을 비대화식으로 돌린다. 모델을 부르지 않아 토큰을 쓰지 않는다(약 5초)."""
+    try:
+        settings = json.loads(agy_settings_path().read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        settings = {}
+    if not isinstance(settings, dict) or settings.get("disableSlashCommands", False) is not False:
+        raise ValueError("Antigravity usage requires slash commands")
     executable = shutil.which("agy.exe") if os.name == "nt" else "agy"
     if not executable:
         raise FileNotFoundError("Antigravity CLI (agy.exe)")
     # The Windows self-updater can open a terminal even during a headless query.
     env = dict(os.environ, AGY_CLI_DISABLE_AUTO_UPDATE="true") if os.name == "nt" else None
-    r = subprocess.run([executable, "-p", slash, "--output-format", "json"],
+    r = subprocess.run([executable, "--disable-slash-commands=false", "-p", slash, "--output-format", "json"],
                        stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8",
-                       errors="replace", timeout=timeout, creationflags=NO_CONSOLE, env=env)
+                       errors="replace", timeout=timeout, creationflags=NO_CONSOLE, env=env, check=True)
     return json.loads(r.stdout)
 
 
@@ -235,7 +245,7 @@ def collect_antigravity():
     except Exception:
         pass
     try:
-        settings = json.loads((Path.home() / ".gemini" / "antigravity-cli" / "settings.json").read_text(encoding="utf-8"))
+        settings = json.loads(agy_settings_path().read_text(encoding="utf-8"))
         out["model"] = settings.get("model")
     except Exception:
         pass
@@ -245,7 +255,8 @@ def collect_antigravity():
 # ------------------------------------------------------------------ 기본 모델·effort 설정
 def read_json(path):
     try:
-        return json.loads(Path(path).read_text(encoding="utf-8"))
+        value = json.loads(Path(path).read_text(encoding="utf-8"))
+        return value if isinstance(value, dict) else None
     except Exception:
         return None
 
@@ -256,23 +267,26 @@ def agent_settings():
     home = Path.home()
     out = {}
     # Claude Code: ~/.claude/settings.json의 model·effortLevel(/effort가 저장), 환경 변수 CLAUDE_CODE_EFFORT_LEVEL이 우선
-    s = read_json(home / ".claude" / "settings.json") or {}
+    claude_path = Path(os.environ.get("CLAUDE_CONFIG_DIR") or home / ".claude").expanduser() / "settings.json"
+    s = read_json(claude_path) or {}
     env_effort = os.environ.get("CLAUDE_CODE_EFFORT_LEVEL")
     out["claude"] = {"model": s.get("model") or "기본값", "effort": env_effort or s.get("effortLevel") or "기본값(설정 없음)",
-                     "source": "~/.claude/settings.json" + (" · CLAUDE_CODE_EFFORT_LEVEL" if env_effort else "")}
+                     "source": str(claude_path) + (" · CLAUDE_CODE_EFFORT_LEVEL" if env_effort else "")}
     # Codex: ~/.codex/config.toml의 model·model_reasoning_effort(프로필을 쓰면 그 값이 우선)
     try:
         import tomllib
-        c = tomllib.loads((home / ".codex" / "config.toml").read_text(encoding="utf-8"))
+        codex_path = Path(os.environ.get("CODEX_HOME") or home / ".codex").expanduser() / "config.toml"
+        c = tomllib.loads(codex_path.read_text(encoding="utf-8"))
         prof = (c.get("profiles") or {}).get(c.get("profile") or "", {})
         out["codex"] = {"model": prof.get("model") or c.get("model") or "기본값", "effort": prof.get("model_reasoning_effort") or c.get("model_reasoning_effort") or "기본값",
-                        "source": "~/.codex/config.toml" + (f" · 프로필 {c['profile']}" if c.get("profile") else "")}
+                        "source": str(codex_path) + (f" · 프로필 {c['profile']}" if c.get("profile") else "")}
     except Exception as e:
         out["codex"] = {"model": None, "effort": None, "source": f"config.toml 읽기 실패: {e}"}
     # Antigravity: ~/.gemini/antigravity-cli/settings.json의 model. effort는 모델 이름의 괄호(Low·Medium·High)
-    a = read_json(home / ".gemini" / "antigravity-cli" / "settings.json") or {}
-    m = re.match(r"^(.*?)\s*\((\w+)\)\s*$", a.get("model") or "")
-    out["antigravity"] = {"model": m.group(1) if m else (a.get("model") or "기본값"), "effort": m.group(2) if m else "기본값",
+    a = read_json(agy_settings_path()) or {}
+    agy_model = a.get("model") if isinstance(a.get("model"), str) else ""
+    m = re.match(r"^(.*?)\s*\((\w+)\)\s*$", agy_model)
+    out["antigravity"] = {"model": m.group(1) if m else (agy_model or "기본값"), "effort": m.group(2) if m else "기본값",
                           "source": "~/.gemini/antigravity-cli/settings.json"}
     # OpenCode: 마지막으로 고른 모델과 그 모델의 variant(추론 강도)
     o = read_json(home / ".local" / "state" / "opencode" / "model.json") or {}

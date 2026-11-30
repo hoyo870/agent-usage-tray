@@ -141,10 +141,10 @@ def build_windows_installer(compiler, bundle, output, stage):
     instructions = []
     for path in paths:
         rel = str(path.relative_to(bundle)).replace("$", "$$")
-        action = "RMDir" if path.is_dir() else "Delete"
+        action = "RMDir" if path.is_dir() else "!insertmacro DeleteOwnedFile"
         instructions.append(f'  {action} "$INSTDIR\\{rel}"')
     manifest.write_text("\n".join(instructions) + "\n", encoding="utf-8-sig")
-    out = output / "AI-Usage-Tray-Setup-x64.exe"
+    out = output.resolve() / "AI-Usage-Tray-Setup-x64.exe"
     temp = out.with_suffix(".tmp.exe")
     script = stage / "setup.nsi"
     script.write_text((HERE / "setup.nsi").read_text(encoding="utf-8"), encoding="utf-8-sig")

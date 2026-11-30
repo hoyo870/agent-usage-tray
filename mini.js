@@ -292,9 +292,9 @@ async function refresh() {
   if (loading || document.hidden) return;
   loading = true;
   try {
-    const response = await fetch('/api/activity', { headers: { 'X-Dashboard-Client': 'mini' } });
-    if (!response.ok) throw new Error('Activity request failed');
-    snapshot = await response.json();
+    const update = await window.usageMini?.activity();
+    if (!update) throw new Error('Activity request failed');
+    snapshot = update;
     connectionLost = false;
   } catch {
     connectionLost = true;

@@ -2,6 +2,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('usageMini', {
   saveView: compact => ipcRenderer.send('usage-mini:preferences', compact),
+  activity: () => ipcRenderer.invoke('usage-mini:activity'),
   onLanguage: callback => {
     ipcRenderer.on('usage-mini:language', (_event, language) => callback(language));
   },

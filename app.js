@@ -44,7 +44,7 @@ const englishData = {
 };
 const display = value => english && Object.hasOwn(englishData, value) ? englishData[value] : value;
 const dateFormat = new Intl.DateTimeFormat(language, {
-  month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZone: 'Asia/Seoul',
+  month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short',
 });
 const numberFormat = new Intl.NumberFormat(language, { maximumFractionDigits: 1 });
 const statusNames = english ? { live: 'Live', saved: 'Saved', unavailable: 'Unavailable', missing: 'CLI not installed' } :

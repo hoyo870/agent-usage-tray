@@ -1,14 +1,12 @@
 """Read the current task from local agent metadata for the mini widget."""
 
-from contextlib import closing
-from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
-import sqlite3
 from threading import Lock
 import time
 
-from completions import epoch, session_sources
+from completions import agy_databases, agy_sessions, epoch, object_fields, session_sources
 
 
 LOOK_BACK = 30 * 60
@@ -40,7 +38,7 @@ def thread_titles(path):
             if offset:
                 file.readline()
             for row in records(file.read()):
-                if row.get("id") and row.get("thread_name"):
+                if isinstance(row.get("id"), str) and row.get("thread_name"):
                     titles[row["id"]] = line_title(row["thread_name"])
     except OSError:
         pass
@@ -48,21 +46,19 @@ def thread_titles(path):
 
 
 def session_activity(path, provider, titles):
-    try:
-        with path.open("rb") as file:
-            meta = next(records(file.readline()), {}).get("payload") or {}
-            origin = meta.get("source")
-            if provider == "codex" and isinstance(origin, dict) and "subagent" in origin:
-                return None
-            offset = max(0, file.seek(0, 2) - 393216)
-            file.seek(offset)
-            if offset:
-                file.readline()
-            tail = file.read()
-    except OSError:
-        return None
+    with path.open("rb") as file:
+        meta = object_fields(next(records(file.readline()), {}).get("payload"))
+        origin = meta.get("source")
+        if provider == "codex" and isinstance(origin, dict) and "subagent" in origin:
+            return None
+        offset = max(0, file.seek(0, 2) - 393216)
+        file.seek(offset)
+        if offset:
+            file.readline()
+        tail = file.read()
 
-    title = titles.get(meta.get("id"), "") if provider == "codex" else ""
+    session = meta.get("id")
+    title = titles.get(session, "") if provider == "codex" and isinstance(session, str) else ""
     prompt = ""
     folder = meta.get("cwd")
     state = None
@@ -70,10 +66,12 @@ def session_activity(path, provider, titles):
     for row in records(tail):
         kind = row.get("type")
         if provider == "codex":
-            payload = row.get("payload") or {}
+            payload = object_fields(row.get("payload"))
             if kind == "turn_context":
                 folder = payload.get("cwd") or folder
             event = payload.get("type")
+            if not isinstance(event, str):
+                continue
             if kind == "event_msg" and event == "user_message":
                 prompt = line_title(payload.get("message")) or prompt
             state_change = None
@@ -88,13 +86,15 @@ def session_activity(path, provider, titles):
             folder = row.get("cwd") or folder
             if kind == "ai-title":
                 title = line_title(row.get("aiTitle")) or title
-            message = row.get("message") or {}
+            message = row.get("message")
+            if not isinstance(message, dict):
+                continue
             state_change = None
             if kind == "user" and not row.get("isMeta"):
                 content = message.get("content")
                 if isinstance(content, list):
-                    content = " ".join(part.get("text", "") for part in content
-                                       if isinstance(part, dict) and part.get("type") == "text")
+                    content = " ".join(part["text"] for part in content if isinstance(part, dict)
+                                       and part.get("type") == "text" and isinstance(part.get("text"), str))
                 text = line_title(content)
                 if text:
                     prompt, state_change = text, "working"
@@ -112,69 +112,125 @@ def session_activity(path, provider, titles):
     return {"state": state, "title": title or prompt or folder_label, "at": changed}
 
 
-def read_agy(path, cutoff):
-    if not path.is_file():
-        return []
-    since = datetime.fromtimestamp(cutoff, timezone.utc).isoformat(sep=" ")
-    try:
-        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.25)) as db:
-            rows = db.execute("""
-                SELECT title, status, not_fully_idle, killed, last_modified_time
-                FROM conversation_summaries
-                WHERE last_user_input_time IS NOT NULL AND COALESCE(nesting_depth, 0) = 0
-                  AND COALESCE(parent_conversation_id, '') = ''
-                  AND (last_modified_time >= ? OR not_fully_idle = 1)
-                ORDER BY last_modified_time DESC LIMIT 12
-            """, (since,)).fetchall()
-    except sqlite3.Error:
-        return []
+def read_agy(databases, cutoff):
     result = []
-    for label, status, busy, killed, modified in rows:
-        state = "idle" if killed else "waiting" if "WAIT" in (status or "") else (
-            "working" if busy or status == "CASCADE_RUN_STATUS_RUNNING" else "done"
+    for row in agy_sessions(databases, cutoff):
+        status = row["status"] or ""
+        state = "idle" if row["killed"] else "waiting" if "WAIT" in status else (
+            "working" if row["not_fully_idle"] or status == "CASCADE_RUN_STATUS_RUNNING" else "done"
         )
-        result.append({"state": state, "title": line_title(label), "at": epoch(modified)})
+        result.append({"state": state, "title": line_title(row["title"]), "at": epoch(row["last_modified_time"]),
+                       "live": state in ("working", "waiting")})
     return result
 
 
+def windows_process_started(pid):
+    """Return the FILETIME used by Claude Code to identify a live process."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.windll.kernel32
+    kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    filetime_pointer = ctypes.POINTER(wintypes.FILETIME)
+    kernel.GetProcessTimes.argtypes = (wintypes.HANDLE, filetime_pointer, filetime_pointer,
+                                      filetime_pointer, filetime_pointer)
+    handle = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return None
+    try:
+        started, exited, system, user = (wintypes.FILETIME() for _ in range(4))
+        if kernel.GetProcessTimes(handle, started, exited, system, user):
+            if not (exited.dwHighDateTime or exited.dwLowDateTime):
+                return (started.dwHighDateTime << 32) | started.dwLowDateTime
+    finally:
+        kernel.CloseHandle(handle)
+    return None
+
+
+def read_claude_active(sessions):
+    if os.name != "nt":
+        return {}
+    states = {"working": "working", "running": "working", "busy": "working", "waiting": "waiting"}
+    active = {}
+    for path in sessions.glob("*.json"):
+        if not path.stem.isdecimal():
+            continue
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+            pid = int(path.stem)
+            if not 0 < pid <= 0xFFFFFFFF or not isinstance(record, dict):
+                continue
+            if record.get("pid") != pid or record.get("kind") != "interactive":
+                continue
+            state = states.get(record.get("status"))
+            session = record.get("sessionId")
+            if not state or not isinstance(session, str) or not session:
+                continue
+            if windows_process_started(pid) != int(record.get("procStart")):
+                continue
+            at = int(record.get("statusUpdatedAt") or record.get("updatedAt") or 0) / 1000
+        except (OSError, TypeError, ValueError):
+            continue
+        title = line_title(record.get("name"))
+        cwd = record.get("cwd")
+        if not title and isinstance(cwd, str):
+            title = Path(cwd).name
+        if session not in active or active[session]["at"] < at:
+            active[session] = {"state": state, "title": title, "at": at, "live": True}
+    return active
+
+
 def pick_activity(entries, now):
-    recent = [row for row in entries if row and row["at"] >= now - LOOK_BACK]
+    recent = [row for row in entries if row and (row.get("live") or row["at"] >= now - LOOK_BACK)]
     active = [row for row in recent if row["state"] in ("working", "waiting")]
     group = active or recent
     if not group:
         return {"state": "idle", "title": "", "others": 0}
-    return {**max(group, key=lambda row: row["at"]), "others": max(0, len(active) - 1)}
+    selected = max(group, key=lambda row: row["at"])
+    return {"state": selected["state"], "title": selected["title"], "at": selected["at"],
+            "others": max(0, len(active) - 1)}
 
 
 class ActivityReader:
     def __init__(self, home=None):
         home = Path.home() if home is None else home
         self.sources = session_sources(home)
-        self.agy = home / ".gemini" / "antigravity-cli" / "conversation_summaries.db"
+        self.agy_dbs = agy_databases(home)
         self.lock = Lock()
         self.last_scan = 0
         self.data = {}
-        self.codex_files = {}
+        self.session_files = {}
         self.codex_titles = {}
 
-    def codex_activity(self, root, pattern, now):
-        titles = thread_titles(root.parent / "session_index.jsonl")
-        previous = self.codex_files if titles == self.codex_titles else {}
+    def transcript_activity(self, provider, root, pattern, active):
+        titles = {}
+        previous = self.session_files.get(provider, {})
+        if provider == "codex":
+            titles = thread_titles(root.parent / "session_index.jsonl")
+            if titles != self.codex_titles:
+                previous = {}
+            self.codex_titles = titles
         current = {}
         for path in root.glob(pattern):
+            cached = previous.get(path)
+            if path.stem in active:
+                if cached:
+                    current[path] = cached
+                continue
             try:
                 info = path.stat()
+                # Windows can leave mtime unchanged while an open transcript grows.
+                version = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+                current[path] = cached if cached and cached[0] == version else (
+                    version, session_activity(path, provider, titles)
+                )
             except OSError:
-                continue
-            # Codex can keep an open writer on Windows while the rollout grows
-            # and the file's modification time stays at its initial value.
-            version = (info.st_ino, info.st_size, info.st_mtime_ns)
-            cached = previous.get(path)
-            current[path] = cached if cached and cached[0] == version else (
-                version, session_activity(path, "codex", titles)
-            )
-        self.codex_files, self.codex_titles = current, titles
-        return pick_activity((entry for _, entry in current.values()), now)
+                if cached:
+                    current[path] = cached
+        self.session_files[provider] = current
+        return [entry for path, (_, entry) in current.items() if path.stem not in active]
 
     def snapshot(self):
         with self.lock:
@@ -183,19 +239,10 @@ class ActivityReader:
                 return self.data
             output = {}
             for provider, (root, pattern) in self.sources.items():
-                if provider == "codex":
-                    output[provider] = self.codex_activity(root, pattern, now)
-                    continue
-                candidate_files = []
-                for path in root.glob(pattern):
-                    try:
-                        modified = path.stat().st_mtime
-                    except OSError:
-                        continue
-                    if modified >= now - LOOK_BACK:
-                        candidate_files.append((modified, path))
-                rows = [session_activity(path, provider, {}) for _, path in sorted(candidate_files, reverse=True)[:10]]
+                active = read_claude_active(root.parent / "sessions") if provider == "claude" else {}
+                rows = self.transcript_activity(provider, root, pattern, active)
+                rows.extend(active.values())
                 output[provider] = pick_activity(rows, now)
-            output["agy"] = pick_activity(read_agy(self.agy, now - LOOK_BACK), now)
+            output["agy"] = pick_activity(read_agy(self.agy_dbs, now - LOOK_BACK), now)
             self.data, self.last_scan = output, now
             return self.data
