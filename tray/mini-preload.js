@@ -10,4 +10,8 @@ contextBridge.exposeInMainWorld('usageMini', {
   onPending: callback => {
     ipcRenderer.on('usage-mini:pending', (_event, providers) => callback(providers));
   },
+  onQuotaResets: callback => {
+    ipcRenderer.on('usage-mini:quota-resets', (_event, id, notices) => callback(id, notices));
+  },
+  dismissResetNotice: id => ipcRenderer.send('usage-mini:reset-notice-dismissed', id),
 });

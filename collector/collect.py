@@ -18,6 +18,7 @@ import glob
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -30,6 +31,7 @@ OUT_DIR = REPO / ".mrmak" / "agent-usage"
 SNAPSHOT = OUT_DIR / "snapshot.json"
 HISTORY = OUT_DIR / "history.jsonl"
 CLAUDE_FILE = OUT_DIR / "claude-statusline.json"
+NO_CONSOLE = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
 def now():
@@ -194,8 +196,13 @@ def iso_epoch(s):
 
 def agy_command(slash, timeout=60):
     """`agy -p /quota`처럼 슬래시 명령을 비대화식으로 돌린다. 모델을 부르지 않아 토큰을 쓰지 않는다(약 5초)."""
-    r = subprocess.run(["agy", "-p", slash, "--output-format", "json"], capture_output=True, text=True, encoding="utf-8",
-                       errors="replace", timeout=timeout, shell=(os.name == "nt"))
+    executable = shutil.which("agy.exe") if os.name == "nt" else "agy"
+    if not executable:
+        raise FileNotFoundError("Antigravity CLI (agy.exe)")
+    # Launch agy's native executable directly so the headless query inherits no shell or terminal.
+    r = subprocess.run([executable, "-p", slash, "--output-format", "json"],
+                       stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8",
+                       errors="replace", timeout=timeout, creationflags=NO_CONSOLE)
     return json.loads(r.stdout)
 
 

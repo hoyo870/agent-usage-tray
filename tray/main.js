@@ -5,12 +5,13 @@ const os = require('node:os');
 const path = require('node:path');
 const readline = require('node:readline');
 const { promisify } = require('node:util');
+const { createQuotaResetTracker } = require('./quota-resets');
 
 const NAME = 'AI Usage Tray';
 const UPDATE_INTERVAL = 10 * 60 * 1000;
 const COMPLETION_INTERVAL = 5000;
-const MINI_WIDTH = 225;
-const MINI_HEIGHT = { full: 300, compact: 167 };
+const MINI_WIDTH = 270;
+const MINI_HEIGHT = { full: 360, compact: 200 };
 const MAC = process.platform === 'darwin';
 const WINDOWS = process.platform === 'win32';
 const PROVIDERS = [
@@ -68,6 +69,9 @@ let miniVisible = true;
 let miniLanguage;
 let miniCompact = false;
 const pendingCompletions = new Set();
+const observeQuotaResets = createQuotaResetTracker();
+const pendingQuotaResets = new Map();
+let resetNoticeId = 0;
 const providerIcons = new Map();
 
 function cliEnvironment() {
@@ -155,6 +159,23 @@ function sendPendingCompletions() {
   miniWindow?.webContents.send('usage-mini:pending', [...pendingCompletions]);
 }
 
+function sendQuotaResetNotice() {
+  if (!miniWindow?.isVisible() || !pendingQuotaResets.size) return;
+  const notices = [...pendingQuotaResets].map(([provider, periods]) => ({ provider, periods: [...periods] }));
+  miniWindow.webContents.send('usage-mini:quota-resets', resetNoticeId, notices);
+}
+
+function updateQuotaResetNotice(snapshot) {
+  const resets = observeQuotaResets(snapshot);
+  if (!resets.length) return;
+  for (const { provider, period } of resets) {
+    if (!pendingQuotaResets.has(provider)) pendingQuotaResets.set(provider, new Set());
+    pendingQuotaResets.get(provider).add(period);
+  }
+  resetNoticeId++;
+  sendQuotaResetNotice();
+}
+
 function setTrayLanguage(language) {
   if (language === miniLanguage) return;
   miniLanguage = language;
@@ -170,8 +191,12 @@ function savePendingCompletions() {
 
 async function openDesktopAgent(provider) {
   try {
-    const { stdout } = await runFile(python, ['-I', '-B', path.join(dashboard, 'desktop_agents.py'), provider],
-      { windowsHide: true, timeout: 10000 });
+    const args = ['-I', '-B', path.join(dashboard, 'desktop_agents.py'), provider];
+    if (WINDOWS) {
+      const handle = miniWindow.getNativeWindowHandle();
+      args.push(String(handle.length === 8 ? handle.readBigUInt64LE() : handle.readUInt32LE()));
+    }
+    const { stdout } = await runFile(python, args, { windowsHide: true, timeout: 30000 });
     const result = stdout.trim();
     if (result === 'foreground' && pendingCompletions.delete(provider)) savePendingCompletions();
     return result;
@@ -249,7 +274,10 @@ async function setMiniVisible(visible, save = true) {
       const settings = new URLSearchParams({ lang: miniLanguage, compact: miniCompact ? '1' : '0' });
       await miniWindow.loadURL(`${url}#${settings}`);
     }
-    if (miniVisible && !stopping) miniWindow.showInactive();
+    if (miniVisible && !stopping) {
+      miniWindow.showInactive();
+      sendQuotaResetNotice();
+    }
   } catch (error) {
     console.error(error.message);
   }
@@ -307,6 +335,7 @@ function refresh() {
         renderTray();
       }
       usage = await getJson(base, '/api/refresh', { method: 'POST', headers: { 'X-Dashboard-Refresh': '1' } });
+      updateQuotaResetNotice(usage);
       connectionLost = false;
     } catch (error) {
       connectionLost = true;
@@ -356,7 +385,7 @@ async function pollCompletions() {
   polling = true;
   try {
     const headers = { 'X-Dashboard-Client': 'tray', 'X-Dashboard-Pending': pendingCompletions.size ? '1' : '0' };
-    const { counts, foreground } = await getJson(origin, '/api/completions', { headers });
+    const { counts, foreground, usageCheckedAt } = await getJson(origin, '/api/completions', { headers });
     if (stopping) return;
     let changed = pendingCompletions.delete(foreground);
     for (const { key } of PROVIDERS) {
@@ -367,6 +396,15 @@ async function pollCompletions() {
     }
     if (changed) savePendingCompletions();
     showCompletions(counts);
+    if (!refreshPromise && usageCheckedAt && usageCheckedAt !== usage?.checkedAt) {
+      const snapshot = await getJson(origin, '/api/usage');
+      if (!refreshPromise && snapshot.checkedAt > (usage?.checkedAt ?? 0)) {
+        usage = snapshot;
+        updateQuotaResetNotice(usage);
+        connectionLost = false;
+        renderTray();
+      }
+    }
   } catch (error) {
     console.error(error.message);
   } finally {
@@ -405,8 +443,12 @@ if (!app.requestSingleInstanceLock()) {
     ipcMain.on('usage-mini:dashboard', event => {
       if (event.sender === miniWindow?.webContents) void openDashboard();
     });
+    ipcMain.on('usage-mini:reset-notice-dismissed', (event, noticeId) => {
+      if (event.sender === miniWindow?.webContents && noticeId === resetNoticeId) pendingQuotaResets.clear();
+    });
     ipcMain.handle('usage-mini:open-agent', (event, provider) => {
       if (event.sender !== miniWindow?.webContents || !providerKeys.has(provider)) return 'blocked';
+      if (WINDOWS && !miniWindow.isFocused()) miniWindow.focus();
       return openDesktopAgent(provider);
     });
     for (const { key } of PROVIDERS) {

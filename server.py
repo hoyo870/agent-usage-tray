@@ -78,7 +78,8 @@ class HiddenCollectorProcess:
 
     @staticmethod
     def run(*args, **kwargs):
-        return subprocess.run(*args, creationflags=subprocess.CREATE_NO_WINDOW, **kwargs)
+        kwargs.setdefault("creationflags", subprocess.CREATE_NO_WINDOW)
+        return subprocess.run(*args, **kwargs)
 
 
 def quota_window(label, window):
@@ -406,7 +407,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
         elif self.path == "/api/completions" and self.server.completions and self.headers.get("X-Dashboard-Client") == "tray":
             counts = self.server.completions.poll()
             track_foreground = counts or self.headers.get("X-Dashboard-Pending") == "1"
-            self.send_json({"counts": counts, "foreground": self.server.foreground() if track_foreground else None})
+            self.send_json({"counts": counts, "foreground": self.server.foreground() if track_foreground else None,
+                            "usageCheckedAt": self.server.usage.snapshot["checkedAt"]})
         elif self.path == "/api/activity" and self.server.activity and self.headers.get("X-Dashboard-Client") == "mini":
             usage = self.server.usage.page_snapshot()["providers"]
             self.send_json({"activity": self.server.activity.snapshot(), "usage": usage})

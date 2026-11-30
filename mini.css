@@ -19,14 +19,16 @@ body {
 }
 
 main {
-  padding: 10px;
+  --compact-usage-width: 96px;
+  position: relative;
+  padding: 12px;
 }
 
 header {
   display: flex;
   align-items: center;
-  gap: 7px;
-  min-height: 36px;
+  gap: 8px;
+  min-height: 43px;
   -webkit-app-region: drag;
 }
 
@@ -45,9 +47,9 @@ h1, p {
 }
 
 h1 {
-  font-size: 14px;
+  font-size: 16px;
   font-weight: 650;
-  line-height: 19px;
+  line-height: 23px;
 }
 
 .heading h1, #summary span, .provider-name, .state, .work {
@@ -64,14 +66,14 @@ h1 {
   gap: 4px;
   margin-top: 1px;
   color: var(--muted);
-  font-size: 10px;
-  line-height: 13px;
+  font-size: 12px;
+  line-height: 15px;
 }
 
 #summary::before {
   flex: none;
-  width: 5px;
-  height: 5px;
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
   background: #768394;
   content: "";
@@ -83,18 +85,18 @@ main[data-active="true"] #summary::before {
 
 .controls {
   display: flex;
-  gap: 4px;
+  gap: 5px;
   -webkit-app-region: no-drag;
 }
 
 .controls button {
   display: grid;
   place-items: center;
-  width: 25px;
-  height: 25px;
+  width: 30px;
+  height: 30px;
   padding: 0;
   border: 1px solid #2f3a48;
-  border-radius: 6px;
+  border-radius: 7px;
   background: #1d2631;
   cursor: pointer;
 }
@@ -119,17 +121,18 @@ button:focus-visible {
 }
 
 .usage-caption {
-  margin: 5px 1px 4px 0;
+  display: none;
+  margin: 6px 10px 5px 0;
   color: var(--muted);
-  font-size: 10px;
-  line-height: 13px;
+  font-size: 11px;
+  line-height: 16px;
   text-align: right;
 }
 
 #agents {
   display: grid;
-  gap: 6px;
-  margin: 0;
+  gap: 7px;
+  margin: 5px 0 0;
   padding: 0;
   list-style: none;
 }
@@ -137,17 +140,17 @@ button:focus-visible {
 .agent-card {
   position: relative;
   display: grid;
-  grid-template-columns: 21px minmax(0, 1fr) auto;
-  grid-template-rows: 21px 16px 14px;
+  grid-template-columns: 25px minmax(0, 1fr) auto;
+  grid-template-rows: 25px 19px 22px;
   grid-template-areas: "icon name state" "work work work" "usage usage usage";
   align-content: center;
   align-items: center;
-  gap: 4px 6px;
+  gap: 5px 7px;
   width: 100%;
-  height: 70px;
-  padding: 0 7px;
+  height: 91px;
+  padding: 0 9px;
   border: 1px solid #303b48;
-  border-radius: 7px;
+  border-radius: 8px;
   background: #1d2630;
   color: inherit;
   font: inherit;
@@ -201,10 +204,10 @@ li[data-pending="true"] .state::before {
 
 .provider-icon {
   grid-area: icon;
-  width: 21px;
-  height: 21px;
-  padding: 3px;
-  border-radius: 5px;
+  width: 25px;
+  height: 25px;
+  padding: 4px;
+  border-radius: 6px;
   background: #2b3542;
   object-fit: contain;
 }
@@ -212,20 +215,20 @@ li[data-pending="true"] .state::before {
 .provider-name {
   grid-area: name;
   color: #d4deea;
-  font-size: 11px;
+  font-size: 13px;
   font-weight: 650;
 }
 
 .state {
   grid-area: state;
   justify-self: end;
-  max-width: 78px;
-  padding: 0 4px;
+  max-width: 94px;
+  padding: 0 5px;
   border-radius: 4px;
   background: #2b3745;
   color: #b6c2d0;
-  font-size: 10px;
-  line-height: 15px;
+  font-size: 11px;
+  line-height: 17px;
 }
 
 .state:empty {
@@ -249,9 +252,9 @@ li[data-pending="true"] .state::before {
 
 .work {
   grid-area: work;
-  font-size: 12px;
+  font-size: 14px;
   font-weight: 550;
-  line-height: 16px;
+  line-height: 19px;
 }
 
 li:is([data-activity="idle"], [data-activity="missing"]) .work {
@@ -260,38 +263,52 @@ li:is([data-activity="idle"], [data-activity="missing"]) .work {
 }
 
 .usage {
-  --meter-color: var(--teal);
   grid-area: usage;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 37px;
-  grid-template-areas: "meter value";
-  align-items: center;
-  gap: 6px;
-  text-align: right;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
 }
 
-.usage:has(meter[data-level="caution"]) {
+.usage-reading {
+  --meter-color: var(--teal);
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-rows: 15px 5px;
+  grid-template-areas: "period value" "meter meter";
+  align-items: center;
+  gap: 2px 4px;
+  color: var(--meter-color);
+}
+
+.usage-reading:has(meter[data-level="caution"]) {
   --meter-color: var(--amber);
 }
 
-.usage:has(meter[data-level="high"]) {
+.usage-reading:has(meter[data-level="high"]) {
   --meter-color: var(--coral);
 }
 
-.usage:has(meter[hidden]), .usage[data-saved="true"] {
+.usage-reading:has(meter[hidden]), .usage-reading[data-saved="true"] {
   color: var(--muted);
 }
 
-.usage:has(meter:not([hidden])):not([data-saved="true"]) {
-  color: var(--meter-color);
+.usage-period {
+  grid-area: period;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 15px;
+  white-space: nowrap;
 }
 
 .usage-value {
   grid-area: value;
-  font-size: 13px;
+  font-size: 14px;
   font-variant-numeric: tabular-nums;
   font-weight: 650;
-  line-height: 14px;
+  line-height: 15px;
+  text-align: right;
+  white-space: nowrap;
 }
 
 meter {
@@ -322,21 +339,36 @@ meter::-webkit-meter-optimum-value {
   background: var(--meter-color);
 }
 
+main[data-compact="true"] .usage-caption {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  width: var(--compact-usage-width);
+  margin-left: auto;
+  column-gap: 8px;
+}
+
 main[data-compact="true"] #agents {
-  gap: 4px;
+  gap: 5px;
+  margin: 0;
 }
 
 main[data-compact="true"] .agent-card {
-  grid-template-columns: 18px minmax(0, 1fr) auto 32px;
-  grid-template-rows: auto;
-  grid-template-areas: "icon name state usage";
-  column-gap: 5px;
-  height: 27px;
+  grid-template-columns: 22px minmax(0, 1fr) var(--compact-usage-width);
+  grid-template-rows: 14px 13px;
+  grid-template-areas: "icon name usage" "icon state usage";
+  gap: 0 6px;
+  height: 32px;
 }
 
 main[data-compact="true"] .provider-icon {
-  width: 18px;
-  height: 18px;
+  width: 22px;
+  height: 22px;
+}
+
+main[data-compact="true"] .state {
+  justify-self: start;
+  font-size: 10px;
+  line-height: 13px;
 }
 
 main[data-compact="true"] .work {
@@ -344,17 +376,80 @@ main[data-compact="true"] .work {
 }
 
 main[data-compact="true"] .usage {
+  gap: 8px;
+}
+
+main[data-compact="true"] .usage-reading {
   grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: 14px 4px;
   grid-template-areas: "value" "meter";
-  gap: 2px;
+}
+
+main[data-compact="true"] .usage-period {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
 }
 
 main[data-compact="true"] .usage-value {
-  font-size: 11px;
-  line-height: 12px;
+  font-size: 13px;
+  line-height: 14px;
 }
 
 main[data-compact="true"] meter,
 main[data-compact="true"] meter::-webkit-meter-bar {
-  height: 3px;
+  height: 4px;
+}
+
+#quota-reset-notice {
+  position: absolute;
+  z-index: 1;
+  inset: auto 12px 12px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 8px;
+  padding: 9px 10px;
+  border: 1px solid #569b92;
+  border-radius: 8px;
+  background: #1a3338;
+  box-shadow: 0 4px 14px #101721c0;
+}
+
+#quota-reset-notice[hidden] {
+  display: none;
+}
+
+#quota-reset-heading {
+  color: #c8f1e9;
+  font-size: 13px;
+  line-height: 17px;
+}
+
+#quota-reset-list {
+  margin: 3px 0 0;
+  padding: 0;
+  color: #d1e2e7;
+  font-size: 11px;
+  line-height: 16px;
+  list-style: none;
+}
+
+#quota-reset-dismiss {
+  min-width: 34px;
+  min-height: 25px;
+  padding: 0 6px;
+  border: 1px solid #497a78;
+  border-radius: 5px;
+  background: #23464a;
+  color: #e4faf5;
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+#quota-reset-dismiss:hover {
+  background: #2e585c;
 }

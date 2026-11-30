@@ -181,7 +181,7 @@ def build(target, cache, output, collector, signer, resource_editor, installer, 
 
         app = resources / "app"
         app.mkdir()
-        for name in ("main.js", "package.json", "mini-preload.js"):
+        for name in ("main.js", "package.json", "mini-preload.js", "quota-resets.js"):
             shutil.copy2(HERE / name, app)
         for name in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
             shutil.copy2(ROOT / name, app)

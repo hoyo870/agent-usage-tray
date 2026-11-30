@@ -10,33 +10,51 @@
 <body>
   <main>
     <header>
-      <img class="mascot" src="/mini-icon.png" width="32" height="32" alt="">
+      <img class="mascot" src="/mini-icon.png" width="38" height="38" alt="">
       <div class="heading">
         <h1>에이전트 사용량</h1>
         <p id="summary" role="status"><span>작업 확인 중</span></p>
       </div>
       <div class="controls">
         <button id="dashboard" type="button" title="대시보드 열기" aria-label="대시보드 열기">
-          <img src="/icons/open-dashboard.png" width="16" height="16" alt="">
+          <img src="/icons/open-dashboard.png" width="19" height="19" alt="">
         </button>
         <button id="density" type="button" title="간소화 보기" aria-label="간소화 보기" aria-expanded="true" aria-controls="agents">
-          <img src="/icons/chevron.png" width="16" height="16" alt="">
+          <img src="/icons/chevron.png" width="19" height="19" alt="">
         </button>
       </div>
     </header>
 
-    <p class="usage-caption">5시간 사용률</p>
+    <p class="usage-caption" aria-hidden="true">
+      <span data-period="session">5시간</span>
+      <span data-period="weekly">주간</span>
+    </p>
     <ul id="agents" aria-label="에이전트 상태"></ul>
+    <aside id="quota-reset-notice" hidden>
+      <div role="status" aria-atomic="true">
+        <strong id="quota-reset-heading">한도 재설정</strong>
+        <ul id="quota-reset-list"></ul>
+      </div>
+      <button id="quota-reset-dismiss" type="button">확인</button>
+    </aside>
     <template id="agent">
       <li>
         <button class="agent-card" type="button">
-          <img class="provider-icon" alt="" width="21" height="21">
+          <img class="provider-icon" alt="" width="25" height="25">
           <strong class="provider-name"></strong>
           <span class="state"></span>
           <span class="work"></span>
-          <span class="usage" title="5시간 사용률">
-            <span class="usage-value"></span>
-            <meter min="0" max="100"></meter>
+          <span class="usage">
+            <span class="usage-reading" data-period="session">
+              <span class="usage-period"></span>
+              <span class="usage-value"></span>
+              <meter min="0" max="100"></meter>
+            </span>
+            <span class="usage-reading" data-period="weekly">
+              <span class="usage-period"></span>
+              <span class="usage-value"></span>
+              <meter min="0" max="100"></meter>
+            </span>
           </span>
         </button>
       </li>

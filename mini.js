@@ -1,26 +1,44 @@
 const names = { claude: 'Claude Code', codex: 'Codex', agy: 'Antigravity' };
+const usageWindows = { session: '5시간', weekly: '7일' };
 const copy = {
   ko: {
-    title: '에이전트 사용량', usage: '5시간 사용률', agents: '에이전트 상태', dashboard: '대시보드 열기',
+    title: '에이전트 사용량', agents: '에이전트 상태', dashboard: '대시보드 열기',
+    periods: { session: '5시간', weekly: '주간' },
+    usage: { session: '5시간 사용률', weekly: '주간 사용률' },
+    resetTime: '초기화 시각', resetUnavailable: '초기화 시각 미제공',
     compact: '간소화 보기', expanded: '전체 보기', checking: '작업 확인 중', reconnecting: '앱 연결 확인 중',
     active: count => count ? `활성 작업 ${count}개` : '활성 작업 없음',
     states: { working: '작업 중', waiting: '입력 대기', done: '최근 완료', idle: '대기 중', missing: '미설치' },
     missing: 'CLI를 찾지 못했습니다', untitled: '제목 없는 작업', empty: '최근 작업 없음',
     more: count => ` 외 ${count}개`,
     open: name => `${name} 열기`, pending: '확인할 완료 작업 있음',
-    appMissing: '데스크톱 앱 없음', appBlocked: '앱 전환 실패',
+    appMissing: '데스크톱 앱 없음', appBlocked: '앱 전환 실패', appRequested: '앱 열기 요청됨',
+    appRunning: '앱이 이미 실행 중',
+    geminiOpened: 'Gemini 열림', geminiOpening: 'Gemini 여는 중',
+    reset: '한도 재설정', dismiss: '확인', dismissReset: '한도 재설정 알림 닫기',
   },
   en: {
-    title: 'Agent Usage', usage: '5h usage', agents: 'Agent status', dashboard: 'Open dashboard',
+    title: 'Agent Usage', agents: 'Agent status', dashboard: 'Open dashboard',
+    periods: { session: '5h', weekly: '7d' },
+    usage: { session: '5-hour usage', weekly: 'Weekly usage' },
+    resetTime: 'Reset time', resetUnavailable: 'Reset time unavailable',
     compact: 'Compact view', expanded: 'Full view', checking: 'Checking tasks', reconnecting: 'Checking connection',
     active: count => count === 1 ? '1 active task' : count ? `${count} active tasks` : 'No active tasks',
     states: { working: 'Working', waiting: 'Awaiting input', done: 'Done', idle: 'Idle', missing: 'Not installed' },
     missing: 'CLI not found', untitled: 'Untitled task', empty: 'No recent tasks',
     more: count => ` +${count} more`,
     open: name => `Open ${name}`, pending: 'Completed task to review',
-    appMissing: 'Desktop app missing', appBlocked: 'Could not switch',
+    appMissing: 'Desktop app missing', appBlocked: 'Could not switch', appRequested: 'App launch requested',
+    appRunning: 'App already running',
+    geminiOpened: 'Gemini opened', geminiOpening: 'Opening Gemini',
+    reset: 'Usage limits reset', dismiss: 'OK', dismissReset: 'Dismiss usage limit reset notice',
   },
 };
+const resetFormats = Object.fromEntries(Object.keys(copy).map(locale => [
+  locale, new Intl.DateTimeFormat(locale, {
+    month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short',
+  }),
+]));
 const settings = new URLSearchParams(location.hash.slice(1));
 const savedLanguage = settings.get('lang');
 let language = savedLanguage === 'ko' || savedLanguage === 'en'
@@ -31,14 +49,20 @@ let connectionLost = false;
 let pending = new Set();
 let launchMessage;
 let launchMessageTimer;
+let quotaResetNotice;
+let quotaResetTimer;
 const main = document.querySelector('main');
 const heading = document.querySelector('h1');
 const list = document.querySelector('#agents');
 const template = document.querySelector('#agent');
 const summary = document.querySelector('#summary span');
-const caption = document.querySelector('.usage-caption');
+const captions = document.querySelectorAll('.usage-caption [data-period]');
 const dashboardButton = document.querySelector('#dashboard');
 const densityButton = document.querySelector('#density');
+const resetNotice = document.querySelector('#quota-reset-notice');
+const resetHeading = document.querySelector('#quota-reset-heading');
+const resetList = document.querySelector('#quota-reset-list');
+const resetDismiss = document.querySelector('#quota-reset-dismiss');
 const rows = {};
 const nativeDots = CSS.supports('text-overflow', '"..."');
 const graphemes = nativeDots ? null : new Intl.Segmenter();
@@ -50,9 +74,13 @@ for (const [key, name] of Object.entries(names)) {
   row.querySelector('.provider-name').title = name;
   row.querySelector('.state').id = `${key}-state`;
   row.querySelector('.work').id = `${key}-work`;
-  row.querySelector('.usage-value').id = `${key}-usage`;
+  const descriptions = [`${key}-state`, `${key}-work`];
+  for (const reading of row.querySelectorAll('.usage-reading')) {
+    reading.id = `${key}-${reading.dataset.period}-usage`;
+    descriptions.push(reading.id);
+  }
   const card = row.querySelector('.agent-card');
-  card.setAttribute('aria-describedby', `${key}-state ${key}-work ${key}-usage`);
+  card.setAttribute('aria-describedby', descriptions.join(' '));
   card.addEventListener('click', () => openAgent(key, card));
   rows[key] = row;
   list.append(row);
@@ -96,14 +124,39 @@ async function openAgent(key, card) {
     card.removeAttribute('aria-busy');
   }
   clearTimeout(launchMessageTimer);
-  launchMessage = result === 'requested' || result === 'foreground' ? null :
-    result === 'missing' ? 'appMissing' : 'appBlocked';
+  const message = {
+    missing: 'appMissing', requested: 'appRequested', 'already-open': 'appRunning',
+    gemini: 'geminiOpened', 'gemini-requested': 'geminiOpening',
+  };
+  launchMessage = result === 'foreground' ? null : message[result] ?? 'appBlocked';
   render();
   if (launchMessage) {
     launchMessageTimer = setTimeout(() => {
       launchMessage = null;
       render();
     }, 3500);
+  }
+}
+
+function renderUsage(row, name, quota, text) {
+  const saved = quota?.status === 'saved';
+  for (const reading of row.querySelectorAll('.usage-reading')) {
+    const { period } = reading.dataset;
+    const limit = quota?.windows.find(item => item.label === usageWindows[period]);
+    const value = limit?.usedPercent;
+    const meter = reading.querySelector('meter');
+    reading.querySelector('.usage-period').textContent = text.periods[period];
+    reading.querySelector('.usage-value').textContent = value == null ? '—' : `${saved ? '~' : ''}${Math.round(value)}%`;
+    const deadline = new Date(limit?.resetsAt * 1000);
+    const resetTime = limit?.resetsAt > 0 && Number.isFinite(deadline.getTime())
+      ? resetFormats[language].format(deadline) : limit?.resetText;
+    const resetHint = resetTime ? `${text.resetTime} · ${resetTime}` : text.resetUnavailable;
+    reading.title = `${text.usage[period]}\n${resetHint}`;
+    reading.dataset.saved = saved;
+    meter.setAttribute('aria-label', `${name} · ${text.usage[period]}`);
+    meter.value = value ?? 0;
+    meter.hidden = value == null;
+    meter.dataset.level = value >= 90 ? 'high' : value >= 70 ? 'caution' : 'ok';
   }
 }
 
@@ -116,19 +169,13 @@ function render() {
     const action = text.open(names[key]);
     labelControl(row.querySelector('.agent-card'), unread ? `${action} · ${text.pending}` : action);
     const title = row.querySelector('.work');
-    const meter = row.querySelector('meter');
-    const usage = row.querySelector('.usage');
-    const percentage = row.querySelector('.usage-value');
-    meter.setAttribute('aria-label', `${names[key]} · ${text.usage}`);
-    usage.title = text.usage;
+    const quota = snapshot?.usage[key];
+    renderUsage(row, names[key], quota, text);
     if (!snapshot) {
       renderTaskTitle(title, text.checking);
-      meter.hidden = true;
-      percentage.textContent = '—';
       continue;
     }
     const task = snapshot.activity[key];
-    const quota = snapshot.usage[key];
     const working = task.state === 'working' || task.state === 'waiting';
     if (working) active += task.others + 1;
     const state = task.state === 'idle' && quota.status === 'missing' ? 'missing' : task.state;
@@ -141,13 +188,6 @@ function render() {
     const taskTitle = task.title ? `${task.title}${more}` :
       state === 'missing' ? text.missing : working ? text.untitled : text.empty;
     renderTaskTitle(title, taskTitle);
-
-    const value = quota.windows.find(item => item.label === '5시간')?.usedPercent;
-    usage.dataset.saved = quota.status === 'saved';
-    meter.value = value ?? 0;
-    meter.hidden = value == null;
-    meter.dataset.level = value >= 90 ? 'high' : value >= 70 ? 'caution' : 'ok';
-    percentage.textContent = value == null ? '—' : `${quota.status === 'saved' ? '~' : ''}${Math.round(value)}%`;
   }
   main.dataset.active = Boolean(active);
   const description = launchMessage ? text[launchMessage] : connectionLost ? text.reconnecting :
@@ -156,18 +196,45 @@ function render() {
   summary.title = description;
 }
 
+function renderQuotaResetNotice() {
+  if (!quotaResetNotice) {
+    resetNotice.hidden = true;
+    return;
+  }
+  const text = copy[language];
+  resetNotice.hidden = false;
+  resetHeading.textContent = text.reset;
+  resetDismiss.textContent = text.dismiss;
+  labelControl(resetDismiss, text.dismissReset);
+  resetList.replaceChildren(...quotaResetNotice.notices.map(({ provider, periods }) => {
+    const item = document.createElement('li');
+    const labels = Object.keys(text.periods).filter(period => periods.includes(period)).map(period => text.periods[period]);
+    item.textContent = `${names[provider]} · ${labels.join(', ')}`;
+    return item;
+  }));
+}
+
+function dismissQuotaResetNotice() {
+  if (!quotaResetNotice) return;
+  clearTimeout(quotaResetTimer);
+  window.usageMini?.dismissResetNotice?.(quotaResetNotice.id);
+  quotaResetNotice = undefined;
+  renderQuotaResetNotice();
+}
+
 function renderLayout() {
   const text = copy[language];
   document.documentElement.lang = language;
   document.title = text.title;
   heading.textContent = text.title;
-  caption.textContent = text.usage;
+  for (const caption of captions) caption.textContent = text.periods[caption.dataset.period];
   list.setAttribute('aria-label', text.agents);
   labelControl(dashboardButton, text.dashboard);
   labelControl(densityButton, compact ? text.expanded : text.compact);
   densityButton.setAttribute('aria-expanded', String(!compact));
   main.dataset.compact = compact;
   render();
+  renderQuotaResetNotice();
 }
 
 let loading = false;
@@ -202,6 +269,15 @@ window.usageMini?.onPending(providers => {
   pending = new Set(providers);
   render();
 });
+window.usageMini?.onQuotaResets?.((id, notices) => {
+  quotaResetNotice = { id, notices };
+  renderQuotaResetNotice();
+  clearTimeout(quotaResetTimer);
+  quotaResetTimer = setTimeout(() => {
+    if (!document.hidden) dismissQuotaResetNotice();
+  }, 12000);
+});
+resetDismiss.addEventListener('click', dismissQuotaResetNotice);
 document.addEventListener('visibilitychange', refresh);
 renderLayout();
 refresh();

@@ -18,11 +18,12 @@ The Windows x64 installer includes Electron and Python. To look up usage for an 
 
 ## Use the widget and tray
 
-- Drag the top of the widget to move it. The chevron switches between full view and compact view. Full view shows task titles and five-hour usage. Compact view shows the three agents, their status, and usage.
-- Click an agent card to bring its desktop app forward or launch it. A completion highlight stays visible until the desktop app is detected in the foreground. The desktop app action requires a graphical app.
+- Drag the top of the widget to move it. The chevron switches between full and compact views. Both views show five-hour and weekly usage and task status. Hover over either usage meter to see when its limit resets. Full view also shows task titles.
+- Click an agent card to bring its desktop app forward or launch it. The Codex card also recognizes the unified ChatGPT desktop app. On Windows, if the Antigravity desktop app is unavailable, the card opens Gemini when installed. When Antigravity or Gemini is already running, the widget attempts to activate the existing window. The Antigravity completion highlight stays visible when Gemini opens.
 - The tray shows five-hour and seven-day usage. Usage refreshes every 10 minutes. Select **Refresh now** to check manually.
 - Select **Language** from the tray menu to switch between English and Korean. Use **Open dashboard** to see available model, reasoning effort, and reset times.
 - **Completion alerts** use local session events. The available task states and completion events depend on the agent.
+- The widget shows a **usage limit reset** notice when an automatic or manual refresh confirms a five-hour or weekly reset. Reopen the widget to see notices detected while it was hidden.
 
 A number prefixed with `~` is a saved reading. A dash means usage is unavailable. Task titles and state come from local agent records. The browser dashboard is served on the local computer.
 
