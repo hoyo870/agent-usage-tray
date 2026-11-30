@@ -61,7 +61,7 @@ class CompletionWatch:
         count = 0
         try:
             info = path.stat()
-            if info.st_mtime < self.started:
+            if provider != "codex" and info.st_mtime < self.started:
                 return 0
             offset = self.offsets.get(path)
             if offset == -1 or offset == info.st_size:

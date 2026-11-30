@@ -8,10 +8,11 @@ const { promisify } = require('node:util');
 const { createQuotaResetTracker } = require('./quota-resets');
 
 const NAME = 'AI Usage Tray';
-const UPDATE_INTERVAL = 10 * 60 * 1000;
+const USAGE_REFRESH_OPTIONS = [1, 3, 5, 10];
+const DEFAULT_USAGE_REFRESH_MINUTES = 10;
 const COMPLETION_INTERVAL = 5000;
 const MINI_WIDTH = 270;
-const MINI_HEIGHT = { full: 360, compact: 200 };
+const MINI_HEIGHT = { full: 388, compact: 230 };
 const MAC = process.platform === 'darwin';
 const WINDOWS = process.platform === 'win32';
 const PROVIDERS = [
@@ -23,11 +24,13 @@ const providerKeys = new Set(PROVIDERS.map(provider => provider.key));
 const runFile = promisify(execFile);
 const dateFormats = Object.fromEntries(['ko', 'en'].map(language =>
   [language, new Intl.DateTimeFormat(language, { hour: 'numeric', minute: '2-digit' })]));
+const englishMinutes = value => `${value} ${value === 1 ? 'minute' : 'minutes'}`;
 const trayCopy = {
   ko: {
     usage: '사용률 · 5시간 / 7일', tooltip: '에이전트 사용량 · 5시간 / 7일',
     missing: 'CLI 미설치', unavailable: '설치됨 · 조회 불가', checking: '사용량 확인 중', disconnected: '조회 연결 끊김',
-    interval: '10분마다 사용량 확인', checked: time => `최근 조회 ${time} · 10분마다`,
+    interval: minutes => `${minutes}분마다 사용량 확인`, checked: (time, minutes) => `최근 조회 ${time} · ${minutes}분마다`,
+    refreshInterval: '한도 조회 간격', minutes: value => `${value}분`,
     refresh: '지금 새로고침', mini: '미니 위젯', dashboard: '대시보드 열기', notifications: '완료 알림',
     startup: '로그인 시 자동 실행', language: '표시 언어', quit: '종료',
     count: (name, count) => `${name} ${count}건`,
@@ -37,7 +40,9 @@ const trayCopy = {
   en: {
     usage: 'Usage · 5h / 7d', tooltip: 'Agent usage · 5h / 7d',
     missing: 'CLI not installed', unavailable: 'Installed · usage unavailable', checking: 'Checking usage', disconnected: 'Connection lost',
-    interval: 'Checks usage every 10 minutes', checked: time => `Last checked ${time} · every 10 minutes`,
+    interval: minutes => `Checks usage every ${englishMinutes(minutes)}`,
+    checked: (time, minutes) => `Last checked ${time} · every ${englishMinutes(minutes)}`,
+    refreshInterval: 'Usage refresh interval', minutes: englishMinutes,
     refresh: 'Refresh now', mini: 'Mini widget', dashboard: 'Open dashboard', notifications: 'Completion alerts',
     startup: 'Launch at login', language: 'Language', quit: 'Quit',
     count: (name, count) => `${name} (${count})`,
@@ -63,6 +68,7 @@ let notifications = true;
 let lastCompletion;
 let currentNotification;
 let usageTimer;
+let usageRefreshMinutes = DEFAULT_USAGE_REFRESH_MINUTES;
 let completionTimer;
 let miniWindow;
 let miniVisible = true;
@@ -144,9 +150,11 @@ function preferencesPath() {
   return path.join(app.getPath('userData'), 'tray-preferences.json');
 }
 
-function saveMiniPreferences() {
+function savePreferences() {
   try {
-    const preferences = { miniVisible, miniLanguage, miniCompact, pendingCompletions: [...pendingCompletions] };
+    const preferences = {
+      miniVisible, miniLanguage, miniCompact, usageRefreshMinutes, pendingCompletions: [...pendingCompletions],
+    };
     const file = preferencesPath();
     fs.writeFileSync(`${file}.tmp`, JSON.stringify(preferences), 'utf8');
     fs.renameSync(`${file}.tmp`, file);
@@ -179,13 +187,13 @@ function updateQuotaResetNotice(snapshot) {
 function setTrayLanguage(language) {
   if (language === miniLanguage) return;
   miniLanguage = language;
-  saveMiniPreferences();
+  savePreferences();
   miniWindow?.webContents.send('usage-mini:language', language);
   renderTray();
 }
 
 function savePendingCompletions() {
-  saveMiniPreferences();
+  savePreferences();
   sendPendingCompletions();
 }
 
@@ -236,7 +244,7 @@ function launchAtLogin() {
 
 async function setMiniVisible(visible, save = true) {
   miniVisible = visible;
-  if (save) saveMiniPreferences();
+  if (save) savePreferences();
   renderTray();
   if (!visible) {
     miniWindow?.hide();
@@ -297,12 +305,17 @@ function renderTray() {
   if (MAC) tray.setTitle(PROVIDERS.map(({ key, short }) => `${short} ${reading(key, '5시간')}`).join('  '), { fontType: 'monospacedDigit' });
 
   const status = refreshPromise ? text.checking : connectionLost ? text.disconnected :
-    usage?.checkedAt ? text.checked(dateFormat.format(usage.checkedAt * 1000)) : text.interval;
+    usage?.checkedAt ? text.checked(dateFormat.format(usage.checkedAt * 1000), usageRefreshMinutes) :
+      text.interval(usageRefreshMinutes);
   const items = [{ label: text.usage, enabled: false },
     ...rows.map((label, i) => ({ label, icon: providerIcons.get(PROVIDERS[i].key), enabled: false })),
     { label: status, enabled: false },
     { type: 'separator' },
     { label: text.refresh, enabled: !refreshPromise, click: refresh },
+    { label: text.refreshInterval, submenu: USAGE_REFRESH_OPTIONS.map(minutes => ({
+      label: text.minutes(minutes), type: 'radio', checked: minutes === usageRefreshMinutes,
+      click: () => setUsageRefreshMinutes(minutes),
+    })) },
     { label: text.mini, type: 'checkbox', checked: miniVisible, click: item => setMiniVisible(item.checked) },
     { label: text.dashboard, click: openDashboard },
     { label: text.language, submenu: [
@@ -323,6 +336,19 @@ function renderTray() {
   }
   items.push({ type: 'separator' }, { label: text.quit, click: () => app.quit() });
   tray.setContextMenu(Menu.buildFromTemplate(items));
+}
+
+function scheduleUsageRefresh() {
+  clearInterval(usageTimer);
+  usageTimer = setInterval(refresh, usageRefreshMinutes * 60_000);
+}
+
+function setUsageRefreshMinutes(minutes) {
+  if (minutes === usageRefreshMinutes) return;
+  usageRefreshMinutes = minutes;
+  scheduleUsageRefresh();
+  savePreferences();
+  renderTray();
 }
 
 function refresh() {
@@ -426,6 +452,9 @@ if (!app.requestSingleInstanceLock()) {
       miniVisible = preferences.miniVisible !== false;
       miniCompact = preferences.miniCompact === true;
       if (preferences.miniLanguage === 'ko' || preferences.miniLanguage === 'en') miniLanguage = preferences.miniLanguage;
+      if (USAGE_REFRESH_OPTIONS.includes(preferences.usageRefreshMinutes)) {
+        usageRefreshMinutes = preferences.usageRefreshMinutes;
+      }
       if (Array.isArray(preferences.pendingCompletions)) {
         for (const key of preferences.pendingCompletions) {
           if (providerKeys.has(key)) pendingCompletions.add(key);
@@ -437,7 +466,7 @@ if (!app.requestSingleInstanceLock()) {
     ipcMain.on('usage-mini:preferences', (event, compact) => {
       if (event.sender !== miniWindow?.webContents || typeof compact !== 'boolean') return;
       miniCompact = compact;
-      saveMiniPreferences();
+      savePreferences();
       resizeMini();
     });
     ipcMain.on('usage-mini:dashboard', event => {
@@ -462,7 +491,7 @@ if (!app.requestSingleInstanceLock()) {
       tray.on('click', () => tray.popUpContextMenu());
       tray.on('balloon-click', openDashboard);
     }
-    usageTimer = setInterval(refresh, UPDATE_INTERVAL);
+    scheduleUsageRefresh();
     completionTimer = setInterval(pollCompletions, COMPLETION_INTERVAL);
     powerMonitor.on('resume', refresh);
     refresh();

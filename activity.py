@@ -154,6 +154,27 @@ class ActivityReader:
         self.lock = Lock()
         self.last_scan = 0
         self.data = {}
+        self.codex_files = {}
+        self.codex_titles = {}
+
+    def codex_activity(self, root, pattern, now):
+        titles = thread_titles(root.parent / "session_index.jsonl")
+        previous = self.codex_files if titles == self.codex_titles else {}
+        current = {}
+        for path in root.glob(pattern):
+            try:
+                info = path.stat()
+            except OSError:
+                continue
+            # Codex can keep an open writer on Windows while the rollout grows
+            # and the file's modification time stays at its initial value.
+            version = (info.st_ino, info.st_size, info.st_mtime_ns)
+            cached = previous.get(path)
+            current[path] = cached if cached and cached[0] == version else (
+                version, session_activity(path, "codex", titles)
+            )
+        self.codex_files, self.codex_titles = current, titles
+        return pick_activity((entry for _, entry in current.values()), now)
 
     def snapshot(self):
         with self.lock:
@@ -162,6 +183,9 @@ class ActivityReader:
                 return self.data
             output = {}
             for provider, (root, pattern) in self.sources.items():
+                if provider == "codex":
+                    output[provider] = self.codex_activity(root, pattern, now)
+                    continue
                 candidate_files = []
                 for path in root.glob(pattern):
                     try:
@@ -170,8 +194,7 @@ class ActivityReader:
                         continue
                     if modified >= now - LOOK_BACK:
                         candidate_files.append((modified, path))
-                titles = thread_titles(root.parent / "session_index.jsonl") if provider == "codex" else {}
-                rows = [session_activity(path, provider, titles) for _, path in sorted(candidate_files, reverse=True)[:10]]
+                rows = [session_activity(path, provider, {}) for _, path in sorted(candidate_files, reverse=True)[:10]]
                 output[provider] = pick_activity(rows, now)
             output["agy"] = pick_activity(read_agy(self.agy, now - LOOK_BACK), now)
             self.data, self.last_scan = output, now

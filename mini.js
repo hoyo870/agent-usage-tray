@@ -6,6 +6,7 @@ const copy = {
     periods: { session: '5시간', weekly: '주간' },
     usage: { session: '5시간 사용률', weekly: '주간 사용률' },
     resetTime: '초기화 시각', resetUnavailable: '초기화 시각 미제공',
+    rabbit: '토끼 비서', nextCharge: '다음 충전', charged: '한도 충전 완료',
     compact: '간소화 보기', expanded: '전체 보기', checking: '작업 확인 중', reconnecting: '앱 연결 확인 중',
     active: count => count ? `활성 작업 ${count}개` : '활성 작업 없음',
     states: { working: '작업 중', waiting: '입력 대기', done: '최근 완료', idle: '대기 중', missing: '미설치' },
@@ -22,6 +23,7 @@ const copy = {
     periods: { session: '5h', weekly: '7d' },
     usage: { session: '5-hour usage', weekly: 'Weekly usage' },
     resetTime: 'Reset time', resetUnavailable: 'Reset time unavailable',
+    rabbit: 'Rabbit assistant', nextCharge: 'Next recharge', charged: 'Limit recharged',
     compact: 'Compact view', expanded: 'Full view', checking: 'Checking tasks', reconnecting: 'Checking connection',
     active: count => count === 1 ? '1 active task' : count ? `${count} active tasks` : 'No active tasks',
     states: { working: 'Working', waiting: 'Awaiting input', done: 'Done', idle: 'Idle', missing: 'Not installed' },
@@ -47,6 +49,7 @@ let compact = settings.get('compact') === '1';
 let snapshot;
 let connectionLost = false;
 let pending = new Set();
+let rabbitTarget;
 let launchMessage;
 let launchMessageTimer;
 let quotaResetNotice;
@@ -56,6 +59,10 @@ const heading = document.querySelector('h1');
 const list = document.querySelector('#agents');
 const template = document.querySelector('#agent');
 const summary = document.querySelector('#summary span');
+const mascot = document.querySelector('.mascot');
+const setRabbitState = createPixelRabbit(mascot.querySelector('canvas'));
+const chargeLabel = document.querySelector('#charge-label');
+const chargeDetail = document.querySelector('#charge-detail');
 const captions = document.querySelectorAll('.usage-caption [data-period]');
 const dashboardButton = document.querySelector('#dashboard');
 const densityButton = document.querySelector('#density');
@@ -160,6 +167,46 @@ function renderUsage(row, name, quota, text) {
   }
 }
 
+function renderRabbit(text) {
+  const activity = connectionLost ? {} : snapshot?.activity ?? {};
+  const providers = Object.keys(names);
+  const waiting = providers.find(key => activity[key]?.state === 'waiting');
+  const charged = quotaResetNotice?.notices.find(({ provider }) => Object.hasOwn(names, provider))?.provider;
+  const working = providers.find(key => activity[key]?.state === 'working');
+  const done = providers.find(key => pending.has(key));
+  rabbitTarget = waiting ?? charged ?? working ?? done;
+  const state = waiting ? 'waiting' : charged ? 'charging' : working ? 'working' : done ? 'done' : 'idle';
+  const action = state === 'charging' ? text.charged : text.states[state];
+  mascot.disabled = !rabbitTarget;
+  labelControl(mascot, rabbitTarget
+    ? `${names[rabbitTarget]} · ${action} · ${text.open(names[rabbitTarget])}`
+    : `${text.rabbit} · ${text.states.idle}`);
+  setRabbitState(state);
+}
+
+function chargeTime(seconds) {
+  const minutes = Math.ceil(seconds / 60);
+  const hours = Math.floor(minutes / 60);
+  const days = Math.floor(hours / 24);
+  if (days) return language === 'ko' ? `${days}일 ${hours % 24}시간` : `${days}d ${hours % 24}h`;
+  if (hours) return language === 'ko' ? `${hours}시간 ${minutes % 60}분` : `${hours}h ${minutes % 60}m`;
+  return language === 'ko' ? `${minutes}분` : `${minutes}m`;
+}
+
+function renderCharge(text) {
+  const now = Date.now() / 1000;
+  const next = snapshot && !connectionLost && nextQuotaReset(snapshot.usage, snapshot.checkedAt, now);
+  chargeLabel.textContent = text.nextCharge;
+  if (!next) {
+    chargeDetail.textContent = text.resetUnavailable;
+    chargeDetail.removeAttribute('title');
+    return;
+  }
+  const target = `${names[next.provider]} · ${text.periods[next.period]}`;
+  chargeDetail.textContent = `${target} · ${chargeTime(next.due - now)}`;
+  chargeDetail.title = `${target} · ${text.resetTime} ${resetFormats[language].format(next.due * 1000)}`;
+}
+
 function render() {
   const text = copy[language];
   let active = 0;
@@ -194,6 +241,8 @@ function render() {
     snapshot ? text.active(active) : text.checking;
   if (summary.textContent !== description) summary.textContent = description;
   summary.title = description;
+  renderRabbit(text);
+  renderCharge(text);
 }
 
 function renderQuotaResetNotice() {
@@ -220,6 +269,7 @@ function dismissQuotaResetNotice() {
   window.usageMini?.dismissResetNotice?.(quotaResetNotice.id);
   quotaResetNotice = undefined;
   renderQuotaResetNotice();
+  renderRabbit(copy[language]);
 }
 
 function renderLayout() {
@@ -265,6 +315,9 @@ densityButton.addEventListener('click', () => {
   window.usageMini?.saveView(compact);
 });
 dashboardButton.addEventListener('click', () => window.usageMini?.dashboard());
+mascot.addEventListener('click', () => {
+  if (rabbitTarget) void openAgent(rabbitTarget, rows[rabbitTarget].querySelector('.agent-card'));
+});
 window.usageMini?.onPending(providers => {
   pending = new Set(providers);
   render();
@@ -272,6 +325,7 @@ window.usageMini?.onPending(providers => {
 window.usageMini?.onQuotaResets?.((id, notices) => {
   quotaResetNotice = { id, notices };
   renderQuotaResetNotice();
+  renderRabbit(copy[language]);
   clearTimeout(quotaResetTimer);
   quotaResetTimer = setTimeout(() => {
     if (!document.hidden) dismissQuotaResetNotice();

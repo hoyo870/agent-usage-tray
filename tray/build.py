@@ -191,7 +191,7 @@ def build(target, cache, output, collector, signer, resource_editor, installer, 
         dashboard = resources / "dashboard"
         dashboard.mkdir()
         for name in ("server.py", "completions.py", "activity.py", "desktop_agents.py", "index.html", "style.css", "app.js",
-                     "mini.html", "mini.css", "mini.js"):
+                     "mini.html", "mini.css", "mini.js", "mini-rabbit.js"):
             shutil.copy2(ROOT / name, dashboard)
         shutil.copytree(ROOT / "icons", dashboard / "icons")
         (dashboard / "collector").mkdir()

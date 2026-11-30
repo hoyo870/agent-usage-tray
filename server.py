@@ -24,9 +24,9 @@ CACHE = ROOT / "usage-cache.json"
 INITIAL_PATH = os.environ.get("PATH", "")
 HOST = "127.0.0.1"
 HOST_URL = f"http://{HOST}:8765"
-MINI_ICON = ROOT / "tray" / "assets" / "app-icon.png"
-if not MINI_ICON.is_file():
-    MINI_ICON = ROOT.parent / "app" / "assets" / "app-icon.png"
+TRAY_FILES = ROOT / "tray"
+if not TRAY_FILES.is_dir():
+    TRAY_FILES = ROOT.parent / "app"
 STATIC = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/index.html": ("index.html", "text/html; charset=utf-8"),
@@ -40,7 +40,9 @@ STATIC = {
     "/mini": ("mini.html", "text/html; charset=utf-8"),
     "/mini.css": ("mini.css", "text/css; charset=utf-8"),
     "/mini.js": ("mini.js", "text/javascript; charset=utf-8"),
-    "/mini-icon.png": (MINI_ICON, "image/png"),
+    "/mini-rabbit.js": ("mini-rabbit.js", "text/javascript; charset=utf-8"),
+    "/quota-resets.js": (TRAY_FILES / "quota-resets.js", "text/javascript; charset=utf-8"),
+    "/mini-icon.png": (TRAY_FILES / "assets" / "app-icon.png", "image/png"),
 }
 CLAUDE_ROW = re.compile(
     r"^(Current session|Current week(?: \([^\r\n]+\))?):\s*"
@@ -410,8 +412,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.send_json({"counts": counts, "foreground": self.server.foreground() if track_foreground else None,
                             "usageCheckedAt": self.server.usage.snapshot["checkedAt"]})
         elif self.path == "/api/activity" and self.server.activity and self.headers.get("X-Dashboard-Client") == "mini":
-            usage = self.server.usage.page_snapshot()["providers"]
-            self.send_json({"activity": self.server.activity.snapshot(), "usage": usage})
+            quota = self.server.usage.page_snapshot()
+            self.send_json({"activity": self.server.activity.snapshot(), "usage": quota["providers"],
+                            "checkedAt": quota["checkedAt"]})
         elif self.path in STATIC:
             filename, content_type = STATIC[self.path]
             source = ROOT / filename

@@ -55,6 +55,22 @@ function resetDeadline(row, observedAt) {
   }
 }
 
+function nextQuotaReset(providers, checkedAt, now) {
+  let next = null;
+  for (const [provider, card] of Object.entries(providers)) {
+    if (card.status !== 'live') continue;
+    const observedAt = card.capturedAt ?? checkedAt;
+    if (!Number.isFinite(observedAt)) continue;
+    for (const row of card.windows) {
+      const period = periods[row.label];
+      if (!period || !(row.usedPercent > 0)) continue;
+      const due = resetDeadline(row, observedAt);
+      if (due > now && (!next || due < next.due)) next = { provider, period, due };
+    }
+  }
+  return next;
+}
+
 function createQuotaResetTracker() {
   const lastLive = new Map();
   return function observe(snapshot) {
@@ -87,4 +103,4 @@ function createQuotaResetTracker() {
   };
 }
 
-module.exports = { createQuotaResetTracker };
+if (typeof module !== 'undefined') module.exports = { createQuotaResetTracker, nextQuotaReset };

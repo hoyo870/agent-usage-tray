@@ -5,12 +5,16 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>에이전트 사용량</title>
   <link rel="stylesheet" href="/mini.css">
+  <script src="/quota-resets.js" defer></script>
+  <script src="/mini-rabbit.js" defer></script>
   <script src="/mini.js" defer></script>
 </head>
 <body>
   <main>
     <header>
-      <img class="mascot" src="/mini-icon.png" width="38" height="38" alt="">
+      <button class="mascot" type="button" disabled>
+        <canvas width="22" height="22" aria-hidden="true"></canvas>
+      </button>
       <div class="heading">
         <h1>에이전트 사용량</h1>
         <p id="summary" role="status"><span>작업 확인 중</span></p>
@@ -30,6 +34,11 @@
       <span data-period="weekly">주간</span>
     </p>
     <ul id="agents" aria-label="에이전트 상태"></ul>
+    <p id="next-charge">
+      <span class="charge-icon" aria-hidden="true"></span>
+      <span id="charge-label">다음 충전</span>
+      <span id="charge-detail" class="charge-detail">시각 미제공</span>
+    </p>
     <aside id="quota-reset-notice" hidden>
       <div role="status" aria-atomic="true">
         <strong id="quota-reset-heading">한도 재설정</strong>

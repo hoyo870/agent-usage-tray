@@ -199,10 +199,11 @@ def agy_command(slash, timeout=60):
     executable = shutil.which("agy.exe") if os.name == "nt" else "agy"
     if not executable:
         raise FileNotFoundError("Antigravity CLI (agy.exe)")
-    # Launch agy's native executable directly so the headless query inherits no shell or terminal.
+    # The Windows self-updater can open a terminal even during a headless query.
+    env = dict(os.environ, AGY_CLI_DISABLE_AUTO_UPDATE="true") if os.name == "nt" else None
     r = subprocess.run([executable, "-p", slash, "--output-format", "json"],
                        stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8",
-                       errors="replace", timeout=timeout, creationflags=NO_CONSOLE)
+                       errors="replace", timeout=timeout, creationflags=NO_CONSOLE, env=env)
     return json.loads(r.stdout)
 
 
