@@ -1,0 +1,5 @@
+usage-cache.json
+usage-cache.tmp
+__pycache__/
+local-assets/
+tray/dist/

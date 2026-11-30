@@ -1,0 +1,491 @@
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+from threading import Lock, Thread, Timer
+import time
+from urllib.error import URLError
+from urllib.request import urlopen
+import webbrowser
+
+
+ROOT = Path(__file__).resolve().parent
+WORKSPACE = ROOT.parent / "mr-mak-workspace"
+if not WORKSPACE.is_dir():
+    WORKSPACE = Path.home() / "GameDesignHarness" / "mr-mak-workspace"
+CACHE = ROOT / "usage-cache.json"
+INITIAL_PATH = os.environ.get("PATH", "")
+HOST = "127.0.0.1"
+HOST_URL = f"http://{HOST}:8765"
+MINI_ICON = ROOT / "tray" / "assets" / "app-icon.png"
+if not MINI_ICON.is_file():
+    MINI_ICON = ROOT.parent / "app" / "assets" / "app-icon.png"
+STATIC = {
+    "/": ("index.html", "text/html; charset=utf-8"),
+    "/index.html": ("index.html", "text/html; charset=utf-8"),
+    "/style.css": ("style.css", "text/css; charset=utf-8"),
+    "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/icons/claude.png": ("icons/claude.png", "image/png"),
+    "/icons/codex.png": ("icons/codex.png", "image/png"),
+    "/icons/agy.png": ("icons/agy.png", "image/png"),
+    "/icons/chevron.png": ("icons/chevron.png", "image/png"),
+    "/icons/open-dashboard.png": ("icons/open-dashboard.png", "image/png"),
+    "/mini": ("mini.html", "text/html; charset=utf-8"),
+    "/mini.css": ("mini.css", "text/css; charset=utf-8"),
+    "/mini.js": ("mini.js", "text/javascript; charset=utf-8"),
+    "/mini-icon.png": (MINI_ICON, "image/png"),
+}
+CLAUDE_ROW = re.compile(
+    r"^(Current session|Current week(?: \([^\r\n]+\))?):\s*"
+    r"(\d+(?:\.\d+)?)% used(?:\s+[·•]\s+resets\s+(.+))?$",
+    re.MULTILINE | re.IGNORECASE,
+)
+CLAUDE_MODEL = re.compile(r"^Current model: `([^`\r\n]+)`(?: \(effort: ([^()\r\n]+)\))?", re.MULTILINE)
+PROVIDER_ERRORS = (OSError, ValueError, subprocess.SubprocessError, KeyError, TypeError)
+
+# Import the quota readers from the sibling workspace without running their CLI.
+sys.dont_write_bytecode = True
+collector = ROOT / "collector"
+if not collector.is_dir():
+    collector = WORKSPACE / "scripts" / "agent-usage"
+sys.path.insert(0, str(collector))
+try:
+    import collect as workspace_usage
+except ImportError:
+    workspace_usage = None
+finally:
+    sys.path.pop(0)
+if workspace_usage:
+    workspace_usage.CLAUDE_FILE = WORKSPACE / ".mrmak" / "agent-usage" / "claude-statusline.json"
+
+
+class HiddenCollectorProcess:
+    """Keep the reused collector's Windows child processes out of the foreground."""
+
+    PIPE = subprocess.PIPE
+    DEVNULL = subprocess.DEVNULL
+
+    @staticmethod
+    def Popen(*args, **kwargs):
+        return subprocess.Popen(*args, creationflags=subprocess.CREATE_NO_WINDOW, **kwargs)
+
+    @staticmethod
+    def run(*args, **kwargs):
+        return subprocess.run(*args, creationflags=subprocess.CREATE_NO_WINDOW, **kwargs)
+
+
+def quota_window(label, window):
+    if not isinstance(window, dict):
+        return None
+    value = window.get("usedPercent")
+    if type(value) not in (int, float) or not math.isfinite(value):
+        return None
+    reset = window.get("resetsAt")
+    return {
+        "label": label,
+        "usedPercent": min(max(value, 0), 100),
+        "resetsAt": reset if type(reset) in (int, float) and math.isfinite(reset) else None,
+    }
+
+
+def windows(data):
+    return [row for row in (quota_window("5시간", data.get("five")), quota_window("7일", data.get("week"))) if row]
+
+
+def find_cli(key):
+    if os.name == "nt":
+        if key in ("claude", "codex"):
+            return shutil.which(f"{key}.cmd") or shutil.which(f"{key}.exe")
+        return shutil.which(f"{key}.exe")
+    return shutil.which(key)
+
+
+def sync_windows_cli_path():
+    if os.name != "nt":
+        return
+    import winreg
+    paths = [INITIAL_PATH]
+    for hive, name in (
+        (winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+        (winreg.HKEY_CURRENT_USER, "Environment"),
+    ):
+        try:
+            with winreg.OpenKey(hive, name) as environment:
+                paths.append(os.path.expandvars(winreg.QueryValueEx(environment, "Path")[0]))
+        except OSError:
+            continue
+    os.environ["PATH"] = os.pathsep.join(paths)
+
+
+def claude_report(slash, options=()):
+    command = find_cli("claude")
+    if not command:
+        raise FileNotFoundError("Claude Code CLI")
+    result = subprocess.run(
+        [command, "--safe-mode", "--no-session-persistence", "--max-budget-usd", "0.000001",
+         *options, "-p", slash, "--output-format", "json"],
+        stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8",
+        errors="replace", timeout=25, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=True,
+    )
+    payload = json.loads(result.stdout)
+    if payload.get("is_error") or payload.get("num_turns") != 0 or payload.get("duration_api_ms") != 0:
+        raise ValueError("No Claude CLI report")
+    return payload["result"]
+
+
+def claude_live():
+    main = {}
+    by_model = []
+    for name, percent, reset in CLAUDE_ROW.findall(claude_report("/usage")):
+        row = {"usedPercent": min(float(percent), 100), "resetText": reset}
+        if name.lower() == "current session":
+            main["five"] = dict(row, label="5시간")
+        elif name.lower() in ("current week", "current week (all models)"):
+            main["week"] = dict(row, label="7일")
+        else:
+            label = name.split("(", 1)[1].rstrip(")")
+            by_model.append({"name": label, "windows": [dict(row, label="7일")]})
+    limits = [main[key] for key in ("five", "week") if key in main]
+    if not (limits or by_model):
+        raise ValueError("No Claude usage limits")
+    return {"status": "live", "capturedAt": time.time(), "windows": limits, "groups": by_model,
+            "source": "Claude Code /usage"}
+
+
+def claude_selection(config):
+    options = []
+    model = config.get("model")
+    effort = config.get("effort")
+    if model and re.fullmatch(r"[\w./:@\[\]-]+", model, flags=re.ASCII):
+        options.extend(["--model", model])
+    if effort in ("low", "medium", "high", "xhigh", "max"):
+        options.extend(["--effort", effort])
+    match = CLAUDE_MODEL.search(claude_report("/model", options))
+    if not match:
+        raise ValueError("No Claude model and effort report")
+    return {"config": config, "model": match.group(1), "effort": match.group(2)}
+
+
+def codex_card(data, live):
+    return {"status": "live" if live else "saved", "capturedAt": data.get("capturedAt"),
+            "windows": windows(data), "source": "Codex App Server" if live else "Codex 저장 기록"}
+
+
+def agy_card(data, live):
+    model = data.get("model")
+    model_name = (model or "").partition(" (")[0].lower()
+    labels = {"Gemini Models": "Gemini 모델", "Claude and GPT models": "Claude · GPT 모델"}
+    groups = {}
+    for group in data.get("groups", []):
+        name = group["name"]
+        limits = windows(group)
+        if limits:
+            groups[name] = {"name": labels.get(name, name), "windows": limits}
+    key = next((key for key in groups if key.lower() == model_name), None)
+    if not key and model_name.startswith("gemini "):
+        key = "Gemini Models"
+    elif not key and model_name.startswith(("claude ", "gpt")):
+        key = "Claude and GPT models"
+    main = groups.get(key, {})
+    return {"status": "live" if live else "saved", "capturedAt": data.get("capturedAt"),
+            "windows": main.get("windows", []), "groups": list(groups.values()), "model": model,
+            "scope": main.get("name"),
+            "source": "Agy /quota" if live else "Agy 저장 기록"}
+
+
+def claude_saved(data):
+    return {"status": "saved", "capturedAt": data.get("capturedAt"), "windows": windows(data),
+            "source": "Claude Code 상태 줄"}
+
+
+def has_usage(card):
+    return bool(card and (card.get("windows") or card.get("groups")))
+
+
+def feed(key):
+    if key == "claude":
+        return claude_live()
+    if not workspace_usage:
+        raise FileNotFoundError("Workspace quota readers")
+    if key == "codex":
+        data = workspace_usage.collect_codex()
+        return codex_card(data, live=not data.get("error"))
+    data = workspace_usage.collect_antigravity()
+    if data.get("error"):
+        raise ValueError("No Agy usage report")
+    return agy_card(data, live=True)
+
+
+def read_json(path):
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+        return value if isinstance(value, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+PROVIDERS = ("claude", "codex", "agy")
+
+
+def configured_settings():
+    if not workspace_usage:
+        return {key: {} for key in PROVIDERS}
+    try:
+        settings = workspace_usage.agent_settings()
+    except (OSError, ValueError, TypeError, AttributeError, IndexError):
+        return {key: {} for key in PROVIDERS}
+    return {
+        key: {field: settings[source].get(field) for field in ("model", "effort")}
+        for key, source in (("claude", "claude"), ("codex", "codex"), ("agy", "antigravity"))
+    }
+
+
+def newest(*cards):
+    valid = [card for card in cards if has_usage(card)]
+    if valid:
+        return dict(max(valid, key=lambda card: card.get("capturedAt") or 0), status="saved")
+    return {"status": "unavailable", "windows": []}
+
+
+def cached_timestamp(value):
+    return value if type(value) in (int, float) and 0 < value < 8.64e12 else None
+
+
+def cached_windows(rows):
+    if not isinstance(rows, list):
+        return []
+    return [
+        {"label": row["label"], "usedPercent": row["usedPercent"], "resetsAt": cached_timestamp(row.get("resetsAt")),
+         "resetText": row["resetText"] if isinstance(row.get("resetText"), str) else None}
+        for row in rows
+        if isinstance(row, dict) and isinstance(row.get("label"), str) and
+        type(row.get("usedPercent")) in (int, float) and 0 <= row["usedPercent"] <= 100
+    ]
+
+
+def cached_card(card):
+    if not isinstance(card, dict):
+        return None
+    groups = []
+    source_groups = card.get("groups")
+    if isinstance(source_groups, list):
+        for group in source_groups:
+            if isinstance(group, dict) and isinstance(group.get("name"), str):
+                limits = cached_windows(group.get("windows"))
+                if limits:
+                    groups.append({"name": group["name"], "windows": limits})
+    return {
+        "windows": cached_windows(card.get("windows")),
+        "groups": groups,
+        "capturedAt": cached_timestamp(card.get("capturedAt")),
+        "source": card["source"] if isinstance(card.get("source"), str) else "",
+        "scope": card["scope"] if isinstance(card.get("scope"), str) else None,
+    }
+
+
+def initial_snapshot(cache):
+    stored = read_json(cache)
+    providers = stored.get("providers")
+    if not isinstance(providers, dict):
+        providers = {}
+    selection = stored.get("claudeSelection")
+    if not isinstance(selection, dict):
+        selection = None
+    sibling = read_json(WORKSPACE / ".mrmak" / "agent-usage" / "snapshot.json")
+    claude = workspace_usage.collect_claude() if workspace_usage else sibling.get("claude", {})
+    old = {
+        "claude": claude_saved(claude),
+        "codex": codex_card(sibling.get("codex", {}), live=False),
+        "agy": agy_card(sibling.get("antigravity", {}), live=False),
+    }
+    return {"checkedAt": cached_timestamp(stored.get("checkedAt")), "claudeSelection": selection, "providers": {
+        key: newest(cached_card(providers.get(key)), old[key]) for key in PROVIDERS
+    }}
+
+
+class UsageState:
+    def __init__(self, cache):
+        sync_windows_cli_path()
+        self.cache = cache
+        self.snapshot = initial_snapshot(cache)
+        self.refresh_lock = Lock()
+
+    def page_snapshot(self, snapshot=None):
+        snapshot = self.snapshot if snapshot is None else snapshot
+        settings = configured_settings()
+        selection = snapshot.get("claudeSelection")
+        if selection and selection.get("config") == settings["claude"]:
+            settings["claude"] = {
+                field: selection.get(field) or settings["claude"].get(field) for field in ("model", "effort")
+            }
+        providers = {
+            key: snapshot["providers"][key] if find_cli(key) else {"status": "missing", "windows": []}
+            for key in PROVIDERS
+        }
+        return {"checkedAt": snapshot["checkedAt"], "providers": providers, "settings": settings}
+
+    def refresh(self):
+        if not self.refresh_lock.acquire(blocking=False):
+            with self.refresh_lock:
+                return self.snapshot
+        try:
+            sync_windows_cli_path()
+            previous = self.snapshot["providers"]
+            installed = [key for key in PROVIDERS if find_cli(key)]
+            updated = dict(previous)
+            selection = self.snapshot.get("claudeSelection")
+            with ThreadPoolExecutor(max_workers=len(PROVIDERS) + 1) as executor:
+                selection_future = executor.submit(claude_selection, configured_settings()["claude"]) if "claude" in installed else None
+                pending = {key: executor.submit(feed, key) for key in installed}
+                for key, result in pending.items():
+                    try:
+                        card = result.result()
+                    except PROVIDER_ERRORS as exc:
+                        print(f"{key}: {type(exc).__name__}", file=sys.stderr)
+                        card = claude_saved(workspace_usage.collect_claude()) if key == "claude" and workspace_usage else None
+                    if has_usage(card) and card["status"] == "live":
+                        updated[key] = card
+                    else:
+                        updated[key] = newest(previous[key], card)
+                if selection_future:
+                    try:
+                        selection = selection_future.result()
+                    except PROVIDER_ERRORS as exc:
+                        print(f"claude model: {type(exc).__name__}", file=sys.stderr)
+            self.snapshot = {"checkedAt": time.time(), "providers": updated, "claudeSelection": selection}
+            try:
+                pending_cache = self.cache.with_suffix(".tmp")
+                pending_cache.write_text(json.dumps(self.snapshot, ensure_ascii=False), encoding="utf-8")
+                pending_cache.replace(self.cache)
+            except OSError as exc:
+                print(f"Usage cache: {exc.strerror}", file=sys.stderr)
+            return self.snapshot
+        finally:
+            self.refresh_lock.release()
+
+
+class DashboardServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = False
+
+
+class DashboardHandler(BaseHTTPRequestHandler):
+    def respond(self, status, content_type, body):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; base-uri 'none'")
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
+
+    def send_json(self, payload):
+        self.respond(200, "application/json; charset=utf-8", json.dumps(payload, ensure_ascii=False).encode())
+
+    def valid_host(self):
+        return self.headers.get("Host") == f"{HOST}:{self.server.server_port}"
+
+    def do_GET(self):
+        if not self.valid_host():
+            self.send_error(403)
+        elif self.path == "/api/health":
+            self.send_json({"app": "agent-usage-dashboard"})
+        elif self.path == "/api/usage":
+            self.send_json(self.server.usage.page_snapshot())
+        elif self.path == "/api/completions" and self.server.completions and self.headers.get("X-Dashboard-Client") == "tray":
+            counts = self.server.completions.poll()
+            track_foreground = counts or self.headers.get("X-Dashboard-Pending") == "1"
+            self.send_json({"counts": counts, "foreground": self.server.foreground() if track_foreground else None})
+        elif self.path == "/api/activity" and self.server.activity and self.headers.get("X-Dashboard-Client") == "mini":
+            usage = self.server.usage.page_snapshot()["providers"]
+            self.send_json({"activity": self.server.activity.snapshot(), "usage": usage})
+        elif self.path in STATIC:
+            filename, content_type = STATIC[self.path]
+            source = ROOT / filename
+            if self.path in ("/icons/claude.png", "/icons/codex.png", "/icons/agy.png"):
+                local_icon = ROOT / "local-assets" / filename
+                if local_icon.is_file():
+                    source = local_icon
+            self.respond(200, content_type, source.read_bytes())
+        else:
+            self.send_error(404)
+
+    def do_POST(self):
+        origin = f"http://{HOST}:{self.server.server_port}"
+        if not self.valid_host() or self.headers.get("Origin", origin) != origin or self.headers.get("X-Dashboard-Refresh") != "1":
+            self.send_error(403)
+        elif self.path != "/api/refresh":
+            self.send_error(404)
+        else:
+            self.send_json(self.server.usage.page_snapshot(self.server.usage.refresh()))
+
+    def log_message(self, format, *args):
+        pass
+
+
+def stop_when_parent_exits(server):
+    sys.stdin.buffer.read()
+    server.shutdown()
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Local AI usage dashboard")
+    parser.add_argument("--open", action="store_true", help="Open the dashboard in the default browser")
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--cache", type=Path, default=CACHE)
+    parser.add_argument("--watch-parent", action="store_true")
+    args = parser.parse_args()
+    url = HOST_URL if args.port == 8765 else f"http://{HOST}:{args.port}"
+    try:
+        server = DashboardServer((HOST, args.port), DashboardHandler)
+    except OSError as error:
+        try:
+            with urlopen(f"{url}/api/health", timeout=2) as response:
+                running = json.load(response).get("app") == "agent-usage-dashboard"
+        except (OSError, URLError, ValueError):
+            running = False
+        if not running:
+            parser.exit(1, f"Could not start the dashboard at {url}: {error}\n")
+        if args.open:
+            webbrowser.open(f"{url}/")
+        return
+
+    with server:
+        server.completions = None
+        server.activity = None
+        if args.watch_parent and os.name == "nt" and workspace_usage:
+            workspace_usage.subprocess = HiddenCollectorProcess()
+        server.usage = UsageState(args.cache)
+        url = f"http://{HOST}:{server.server_port}"
+        if args.watch_parent:
+            sys.path.insert(0, str(ROOT))
+            from completions import CompletionWatch
+            from activity import ActivityReader
+            from desktop_agents import foreground_provider
+            sys.path.pop(0)
+            server.completions = CompletionWatch()
+            server.activity = ActivityReader()
+            server.foreground = foreground_provider
+            Thread(target=stop_when_parent_exits, args=(server,), daemon=True).start()
+        print(f"AI usage dashboard  {url}/  (Ctrl+C to stop)", flush=True)
+        if args.open:
+            Timer(0.25, webbrowser.open, args=[f"{url}/"]).start()
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+
+
+if __name__ == "__main__":
+    main()

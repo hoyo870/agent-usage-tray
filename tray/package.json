@@ -1,0 +1,7 @@
+{
+  "name": "ai-usage-tray",
+  "productName": "AI Usage Tray",
+  "version": "1.0.0",
+  "private": true,
+  "main": "main.js"
+}

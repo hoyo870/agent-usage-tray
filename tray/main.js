@@ -1,0 +1,435 @@
+const { app, BrowserWindow, Menu, Notification, Tray, ipcMain, nativeImage, powerMonitor, screen, shell } = require('electron');
+const { execFile, spawn } = require('node:child_process');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const readline = require('node:readline');
+const { promisify } = require('node:util');
+
+const NAME = 'AI Usage Tray';
+const UPDATE_INTERVAL = 10 * 60 * 1000;
+const COMPLETION_INTERVAL = 5000;
+const MINI_WIDTH = 225;
+const MINI_HEIGHT = { full: 300, compact: 167 };
+const MAC = process.platform === 'darwin';
+const WINDOWS = process.platform === 'win32';
+const PROVIDERS = [
+  { key: 'claude', name: 'Claude Code', short: 'Cl' },
+  { key: 'codex', name: 'Codex', short: 'Cx' },
+  { key: 'agy', name: 'Antigravity', short: 'Ag' },
+];
+const providerKeys = new Set(PROVIDERS.map(provider => provider.key));
+const runFile = promisify(execFile);
+const dateFormats = Object.fromEntries(['ko', 'en'].map(language =>
+  [language, new Intl.DateTimeFormat(language, { hour: 'numeric', minute: '2-digit' })]));
+const trayCopy = {
+  ko: {
+    usage: '사용률 · 5시간 / 7일', tooltip: '에이전트 사용량 · 5시간 / 7일',
+    missing: 'CLI 미설치', unavailable: '설치됨 · 조회 불가', checking: '사용량 확인 중', disconnected: '조회 연결 끊김',
+    interval: '10분마다 사용량 확인', checked: time => `최근 조회 ${time} · 10분마다`,
+    refresh: '지금 새로고침', mini: '미니 위젯', dashboard: '대시보드 열기', notifications: '완료 알림',
+    startup: '로그인 시 자동 실행', language: '표시 언어', quit: '종료',
+    count: (name, count) => `${name} ${count}건`,
+    last: (time, labels) => `최근 완료 ${time} · ${labels}`,
+    completed: labels => `${labels} 답변 완료`, notice: '새 답변을 확인해 주세요.',
+  },
+  en: {
+    usage: 'Usage · 5h / 7d', tooltip: 'Agent usage · 5h / 7d',
+    missing: 'CLI not installed', unavailable: 'Installed · usage unavailable', checking: 'Checking usage', disconnected: 'Connection lost',
+    interval: 'Checks usage every 10 minutes', checked: time => `Last checked ${time} · every 10 minutes`,
+    refresh: 'Refresh now', mini: 'Mini widget', dashboard: 'Open dashboard', notifications: 'Completion alerts',
+    startup: 'Launch at login', language: 'Language', quit: 'Quit',
+    count: (name, count) => `${name} (${count})`,
+    last: (time, labels) => `Last completed ${time} · ${labels}`,
+    completed: labels => `${labels} finished`, notice: 'Open the agent to review the latest reply.',
+  },
+};
+const dashboard = app.isPackaged ? path.join(process.resourcesPath, 'dashboard') : path.join(__dirname, '..');
+const python = app.isPackaged
+  ? path.join(process.resourcesPath, 'python', ...(WINDOWS ? ['python.exe'] : ['bin', 'python3']))
+  : (process.env.AI_USAGE_TRAY_PYTHON || (WINDOWS ? 'python.exe' : 'python3'));
+
+let tray;
+let child;
+let starting;
+let origin;
+let usage;
+let refreshPromise;
+let polling = false;
+let stopping = false;
+let connectionLost = false;
+let notifications = true;
+let lastCompletion;
+let currentNotification;
+let usageTimer;
+let completionTimer;
+let miniWindow;
+let miniVisible = true;
+let miniLanguage;
+let miniCompact = false;
+const pendingCompletions = new Set();
+const providerIcons = new Map();
+
+function cliEnvironment() {
+  if (!MAC) return process.env;
+  // Finder launches outside the interactive shell, so include the standard CLI install locations.
+  const home = os.homedir();
+  const paths = [process.env.PATH, '/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin',
+    ...['.local/bin', '.npm-global/bin', '.npm/bin', '.volta/bin', '.bun/bin'].map(dir => path.join(home, dir))];
+  return { ...process.env, PATH: paths.filter(Boolean).join(path.delimiter) };
+}
+
+function startBackend() {
+  const cacheDirectory = app.getPath('userData');
+  fs.mkdirSync(cacheDirectory, { recursive: true });
+  return new Promise((resolve, reject) => {
+    const processHandle = spawn(python, ['-I', '-B', path.join(dashboard, 'server.py'), '--port', '0',
+      '--watch-parent', '--cache', path.join(cacheDirectory, 'usage-cache.json')], {
+      cwd: cacheDirectory, env: cliEnvironment(), windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    child = processHandle;
+    const timer = setTimeout(() => {
+      processHandle.kill();
+      reject(new Error('Dashboard startup timed out'));
+    }, 15000);
+    processHandle.on('error', reject);
+    processHandle.stdin.on('error', () => {});
+    processHandle.stderr.on('data', data => process.stderr.write(data));
+    processHandle.once('close', (code) => {
+      clearTimeout(timer);
+      if (child === processHandle) {
+        child = undefined;
+        origin = undefined;
+      }
+      reject(new Error(`Dashboard exited (${code})`));
+    });
+    readline.createInterface({ input: processHandle.stdout }).on('line', line => {
+      const match = /^AI usage dashboard  (http:\/\/127\.0\.0\.1:\d+)\//.exec(line);
+      if (!match) return;
+      clearTimeout(timer);
+      origin = match[1];
+      resolve(origin);
+    });
+  });
+}
+
+function backend() {
+  if (origin) return Promise.resolve(origin);
+  if (!starting) starting = startBackend().finally(() => { starting = undefined; });
+  return starting;
+}
+
+async function getJson(base, route, options = {}) {
+  const response = await fetch(`${base}${route}`, { ...options, signal: AbortSignal.timeout(options.method === 'POST' ? 135000 : 4000) });
+  if (!response.ok) throw new Error(`Dashboard returned HTTP ${response.status}`);
+  return response.json();
+}
+
+function quota(key, label) {
+  return usage?.providers?.[key]?.windows.find(row => row.label === label)?.usedPercent;
+}
+
+function reading(key, label) {
+  const value = quota(key, label);
+  if (value == null) return '—';
+  const saved = connectionLost || usage.providers[key].status === 'saved';
+  return `${saved ? '~' : ''}${Math.round(value)}%`;
+}
+
+function preferencesPath() {
+  return path.join(app.getPath('userData'), 'tray-preferences.json');
+}
+
+function saveMiniPreferences() {
+  try {
+    const preferences = { miniVisible, miniLanguage, miniCompact, pendingCompletions: [...pendingCompletions] };
+    const file = preferencesPath();
+    fs.writeFileSync(`${file}.tmp`, JSON.stringify(preferences), 'utf8');
+    fs.renameSync(`${file}.tmp`, file);
+  } catch (error) {
+    console.error(error.message);
+  }
+}
+
+function sendPendingCompletions() {
+  miniWindow?.webContents.send('usage-mini:pending', [...pendingCompletions]);
+}
+
+function setTrayLanguage(language) {
+  if (language === miniLanguage) return;
+  miniLanguage = language;
+  saveMiniPreferences();
+  miniWindow?.webContents.send('usage-mini:language', language);
+  renderTray();
+}
+
+function savePendingCompletions() {
+  saveMiniPreferences();
+  sendPendingCompletions();
+}
+
+async function openDesktopAgent(provider) {
+  try {
+    const { stdout } = await runFile(python, ['-I', '-B', path.join(dashboard, 'desktop_agents.py'), provider],
+      { windowsHide: true, timeout: 10000 });
+    const result = stdout.trim();
+    if (result === 'foreground' && pendingCompletions.delete(provider)) savePendingCompletions();
+    return result;
+  } catch (error) {
+    console.error(error.message);
+    return 'blocked';
+  }
+}
+
+function miniHeight() {
+  return miniCompact ? MINI_HEIGHT.compact : MINI_HEIGHT.full;
+}
+
+function resizeMini() {
+  const bounds = miniWindow.getBounds();
+  const height = miniHeight();
+  if (height === bounds.height) return;
+  const area = screen.getDisplayMatching(bounds).workArea;
+  const y = Math.max(area.y, Math.min(bounds.y, area.y + area.height - height));
+  miniWindow.setBounds({ ...bounds, height, y });
+}
+
+function loginOptions() {
+  return WINDOWS ? { name: NAME, path: process.execPath, args: [] } : {};
+}
+
+function launchAtLogin() {
+  if (!(MAC || WINDOWS) || !app.isPackaged) return false;
+  try {
+    const settings = app.getLoginItemSettings(loginOptions());
+    return WINDOWS ? settings.executableWillLaunchAtLogin : settings.openAtLogin;
+  } catch (error) {
+    console.error(error.message);
+    return false;
+  }
+}
+
+async function setMiniVisible(visible, save = true) {
+  miniVisible = visible;
+  if (save) saveMiniPreferences();
+  renderTray();
+  if (!visible) {
+    miniWindow?.hide();
+    return;
+  }
+
+  try {
+    const base = await backend();
+    if (!miniVisible || stopping) return;
+    if (!miniWindow) {
+      const { x, y, width, height } = screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea;
+      const mini = { width: MINI_WIDTH, height: miniHeight() };
+      const bounds = { ...mini,
+        x: Math.max(x, x + width - mini.width - 18),
+        y: Math.max(y, y + height - mini.height - 18) };
+      miniWindow = new BrowserWindow({ ...bounds, show: false, skipTaskbar: true, frame: false,
+        hasShadow: true, backgroundColor: '#141a22', alwaysOnTop: true, resizable: false,
+        maximizable: false, fullscreenable: false,
+        webPreferences: { preload: path.join(__dirname, 'mini-preload.js'), contextIsolation: true, sandbox: true } });
+      miniWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+      miniWindow.webContents.on('will-navigate', event => event.preventDefault());
+      miniWindow.webContents.on('did-finish-load', () => {
+        miniWindow.webContents.send('usage-mini:language', miniLanguage);
+        sendPendingCompletions();
+      });
+      miniWindow.on('close', event => {
+        if (stopping) return;
+        event.preventDefault();
+        void setMiniVisible(false);
+      });
+      miniWindow.on('closed', () => { miniWindow = undefined; });
+    }
+    const url = `${base}/mini`;
+    if (miniWindow.webContents.getURL().split('#', 1)[0] !== url) {
+      const settings = new URLSearchParams({ lang: miniLanguage, compact: miniCompact ? '1' : '0' });
+      await miniWindow.loadURL(`${url}#${settings}`);
+    }
+    if (miniVisible && !stopping) miniWindow.showInactive();
+  } catch (error) {
+    console.error(error.message);
+  }
+}
+
+function renderTray() {
+  if (!tray || stopping) return;
+  const text = trayCopy[miniLanguage];
+  const dateFormat = dateFormats[miniLanguage];
+  const rows = PROVIDERS.map(({ key, name }) => {
+    const status = usage?.providers?.[key]?.status;
+    if (status === 'missing') return `${name}  ${text.missing}`;
+    if (status === 'unavailable') return `${name}  ${text.unavailable}`;
+    return `${name}  ${reading(key, '5시간')} / ${reading(key, '7일')}`;
+  });
+  tray.setToolTip([text.tooltip, ...rows].join('\n'));
+  if (MAC) tray.setTitle(PROVIDERS.map(({ key, short }) => `${short} ${reading(key, '5시간')}`).join('  '), { fontType: 'monospacedDigit' });
+
+  const status = refreshPromise ? text.checking : connectionLost ? text.disconnected :
+    usage?.checkedAt ? text.checked(dateFormat.format(usage.checkedAt * 1000)) : text.interval;
+  const items = [{ label: text.usage, enabled: false },
+    ...rows.map((label, i) => ({ label, icon: providerIcons.get(PROVIDERS[i].key), enabled: false })),
+    { label: status, enabled: false },
+    { type: 'separator' },
+    { label: text.refresh, enabled: !refreshPromise, click: refresh },
+    { label: text.mini, type: 'checkbox', checked: miniVisible, click: item => setMiniVisible(item.checked) },
+    { label: text.dashboard, click: openDashboard },
+    { label: text.language, submenu: [
+      { label: '한국어', type: 'radio', checked: miniLanguage === 'ko', click: () => setTrayLanguage('ko') },
+      { label: 'English', type: 'radio', checked: miniLanguage === 'en', click: () => setTrayLanguage('en') },
+    ] },
+    { label: text.notifications, type: 'checkbox', checked: notifications, click: item => { notifications = item.checked; } },
+    { label: text.startup, type: 'checkbox', checked: launchAtLogin(),
+      enabled: app.isPackaged && (MAC || WINDOWS), click: item => {
+        try { app.setLoginItemSettings({ ...loginOptions(), openAtLogin: item.checked }); }
+        catch (error) { console.error(error.message); }
+        renderTray();
+      } },
+  ];
+  if (lastCompletion) {
+    const { time, counts } = lastCompletion;
+    items.push({ label: text.last(dateFormat.format(time), completionLabels(counts, text)), enabled: false });
+  }
+  items.push({ type: 'separator' }, { label: text.quit, click: () => app.quit() });
+  tray.setContextMenu(Menu.buildFromTemplate(items));
+}
+
+function refresh() {
+  if (refreshPromise || stopping) return refreshPromise;
+  refreshPromise = (async () => {
+    try {
+      const base = await backend();
+      if (!usage) {
+        usage = await getJson(base, '/api/usage');
+        renderTray();
+      }
+      usage = await getJson(base, '/api/refresh', { method: 'POST', headers: { 'X-Dashboard-Refresh': '1' } });
+      connectionLost = false;
+    } catch (error) {
+      connectionLost = true;
+      console.error(error.message);
+    }
+  })().finally(() => { refreshPromise = undefined; renderTray(); });
+  renderTray();
+  return refreshPromise;
+}
+
+async function openDashboard() {
+  try {
+    await shell.openExternal(`${await backend()}/#lang=${miniLanguage}`);
+  } catch (error) {
+    connectionLost = true;
+    console.error(error.message);
+    renderTray();
+  }
+}
+
+function completionLabels(counts, text) {
+  return PROVIDERS.filter(({ key }) => counts[key] > 0)
+    .map(({ key, name }) => counts[key] > 1 ? text.count(name, counts[key]) : name).join(', ');
+}
+
+function showCompletions(counts) {
+  const finished = PROVIDERS.find(({ key }) => counts[key] > 0);
+  if (!finished) return;
+  const text = trayCopy[miniLanguage];
+  lastCompletion = { time: Date.now(), counts };
+  renderTray();
+  if (!notifications) return;
+  const title = text.completed(completionLabels(counts, text));
+  const body = text.notice;
+  if (WINDOWS) {
+    tray.displayBalloon({ title, content: body, iconType: 'info', largeIcon: false, noSound: true, respectQuietTime: true });
+  } else if (Notification.isSupported()) {
+    currentNotification = new Notification({ title, body, icon: providerIcons.get(finished.key) });
+    currentNotification.on('click', openDashboard);
+    currentNotification.on('failed', (_event, error) => console.error('Notification:', error));
+    currentNotification.show();
+  }
+}
+
+async function pollCompletions() {
+  if (!origin || stopping || polling) return;
+  polling = true;
+  try {
+    const headers = { 'X-Dashboard-Client': 'tray', 'X-Dashboard-Pending': pendingCompletions.size ? '1' : '0' };
+    const { counts, foreground } = await getJson(origin, '/api/completions', { headers });
+    if (stopping) return;
+    let changed = pendingCompletions.delete(foreground);
+    for (const { key } of PROVIDERS) {
+      if (counts[key] > 0 && key !== foreground && !pendingCompletions.has(key)) {
+        pendingCompletions.add(key);
+        changed = true;
+      }
+    }
+    if (changed) savePendingCompletions();
+    showCompletions(counts);
+  } catch (error) {
+    console.error(error.message);
+  } finally {
+    polling = false;
+  }
+}
+
+app.setName(NAME);
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+} else {
+  app.on('second-instance', () => setMiniVisible(true));
+  app.on('window-all-closed', () => {});
+  app.whenReady().then(() => {
+    if (MAC) app.dock?.hide();
+    miniLanguage = app.getLocale().toLowerCase().startsWith('ko') ? 'ko' : 'en';
+    try {
+      const preferences = JSON.parse(fs.readFileSync(preferencesPath(), 'utf8'));
+      miniVisible = preferences.miniVisible !== false;
+      miniCompact = preferences.miniCompact === true;
+      if (preferences.miniLanguage === 'ko' || preferences.miniLanguage === 'en') miniLanguage = preferences.miniLanguage;
+      if (Array.isArray(preferences.pendingCompletions)) {
+        for (const key of preferences.pendingCompletions) {
+          if (providerKeys.has(key)) pendingCompletions.add(key);
+        }
+      }
+    } catch (error) {
+      if (error.code !== 'ENOENT') console.error(error.message);
+    }
+    ipcMain.on('usage-mini:preferences', (event, compact) => {
+      if (event.sender !== miniWindow?.webContents || typeof compact !== 'boolean') return;
+      miniCompact = compact;
+      saveMiniPreferences();
+      resizeMini();
+    });
+    ipcMain.on('usage-mini:dashboard', event => {
+      if (event.sender === miniWindow?.webContents) void openDashboard();
+    });
+    ipcMain.handle('usage-mini:open-agent', (event, provider) => {
+      if (event.sender !== miniWindow?.webContents || !providerKeys.has(provider)) return 'blocked';
+      return openDesktopAgent(provider);
+    });
+    for (const { key } of PROVIDERS) {
+      const localIcon = path.join(dashboard, 'local-assets', 'icons', `${key}.png`);
+      const file = fs.existsSync(localIcon) ? localIcon : path.join(dashboard, 'icons', `${key}.png`);
+      providerIcons.set(key, nativeImage.createFromPath(file).resize({ width: 20, height: 20 }));
+    }
+    const icon = nativeImage.createFromPath(path.join(__dirname, 'assets', 'app-icon.png'));
+    tray = new Tray(icon.resize({ width: 20, height: 20, quality: 'best' }));
+    if (WINDOWS) {
+      tray.on('click', () => tray.popUpContextMenu());
+      tray.on('balloon-click', openDashboard);
+    }
+    usageTimer = setInterval(refresh, UPDATE_INTERVAL);
+    completionTimer = setInterval(pollCompletions, COMPLETION_INTERVAL);
+    powerMonitor.on('resume', refresh);
+    refresh();
+    if (miniVisible) void setMiniVisible(true, false);
+  });
+  app.on('before-quit', () => {
+    stopping = true;
+    clearInterval(usageTimer);
+    clearInterval(completionTimer);
+    child?.stdin.end();
+  });
+}

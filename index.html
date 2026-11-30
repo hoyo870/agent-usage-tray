@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>AI 사용량</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <main class="dashboard">
+    <header class="masthead">
+      <div class="masthead-copy">
+        <h1>AI 사용량</h1>
+        <p>구독 한도와 초기화 시각</p>
+      </div>
+      <div class="refresh-controls">
+        <button id="refresh" type="button" disabled>
+          <span class="refresh-icon" aria-hidden="true">↻</span>
+          <span id="refresh-label">새로고침</span>
+        </button>
+        <p id="feedback" role="status">사용량 불러오는 중</p>
+      </div>
+    </header>
+
+    <p id="notice" class="notice" hidden></p>
+    <noscript><p class="notice">브라우저에서 JavaScript를 켜면 사용량을 확인할 수 있습니다.</p></noscript>
+
+    <div class="cards" id="cards">
+      <section class="card claude" aria-labelledby="claude-title" data-provider="claude">
+        <header class="card-header">
+          <img class="provider-mark" src="icons/claude.png" alt="" width="39" height="39">
+          <h2 id="claude-title">Claude Code</h2>
+          <span class="status" data-status="pending">대기 중</span>
+        </header>
+        <div class="card-body"></div>
+      </section>
+      <section class="card codex" aria-labelledby="codex-title" data-provider="codex">
+        <header class="card-header">
+          <img class="provider-mark" src="icons/codex.png" alt="" width="39" height="39">
+          <h2 id="codex-title">Codex</h2>
+          <span class="status" data-status="pending">대기 중</span>
+        </header>
+        <div class="card-body"></div>
+      </section>
+      <section class="card agy" aria-labelledby="agy-title" data-provider="agy">
+        <header class="card-header">
+          <img class="provider-mark" src="icons/agy.png" alt="" width="39" height="39">
+          <h2 id="agy-title">Agy</h2>
+          <span class="status" data-status="pending">대기 중</span>
+        </header>
+        <div class="card-body"></div>
+      </section>
+    </div>
+  </main>
+
+  <template id="settings-template">
+    <dl class="agent-settings">
+      <div>
+        <dt>기본 모델</dt>
+        <dd class="setting-model"></dd>
+      </div>
+      <div>
+        <dt>추론 레벨</dt>
+        <dd class="setting-effort"></dd>
+      </div>
+    </dl>
+  </template>
+
+  <template id="window-template">
+    <div class="quota">
+      <div class="quota-heading">
+        <span class="quota-label"></span>
+        <strong class="quota-value"></strong>
+      </div>
+      <meter min="0" max="100"></meter>
+      <div class="quota-detail">
+        <span class="quota-remaining"></span>
+        <span class="quota-reset"></span>
+      </div>
+    </div>
+  </template>
+</body>
+</html>

@@ -1,0 +1,312 @@
+#!/usr/bin/env python3
+"""Codex·Claude Code·OpenCode(GitHub Copilot)·Antigravity의 사용량 한도를 한곳에 모은다.
+
+  python scripts/agent-usage/collect.py            # 수집해서 .mrmak/agent-usage/snapshot.json 갱신
+  python scripts/agent-usage/collect.py --print    # 결과를 화면에도 출력
+
+읽기 전용이다. 대화 내용은 읽지 않고 한도·토큰 메타데이터만 읽는다.
+  - Codex: `codex app-server`에 JSON-RPC로 `account/rateLimits/read`를 묻는다(실시간). 실패하면 가장 최근 세션 기록의
+    token_count 이벤트에서 마지막 값을 쓴다(마지막으로 Codex를 쓴 시각 기준이라 오래됐을 수 있다).
+  - Claude Code: 상태 줄 스크립트(claude-statusline.py)가 남긴 `.mrmak/agent-usage/claude-statusline.json`을 읽는다.
+    Claude Code 세션이 열려 있는 동안만 갱신되므로 `capturedAt`을 함께 보여 준다.
+  - OpenCode: `opencode stats`의 토큰 사용량. Copilot 프리미엄 요청의 남은 양은 이 PC에서 조회할 수 없다(GitHub 설정 페이지).
+  - Antigravity: `agy -p /quota --output-format json`(모델을 부르지 않는 슬래시 명령, 토큰 0). 모델 묶음(Gemini·Claude/GPT·Gemini 4 Argon)마다
+    5시간·주간 남은 비율과 초기화 시각. `/credits`의 남은 AI 크레딧, 기본 모델(settings.json의 model)도 함께 적는다.
+"""
+import argparse
+import glob
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+import stdio_utf8  # noqa: F401  (파이프 출력도 UTF-8)
+
+REPO = Path(__file__).resolve().parents[2]
+OUT_DIR = REPO / ".mrmak" / "agent-usage"
+SNAPSHOT = OUT_DIR / "snapshot.json"
+HISTORY = OUT_DIR / "history.jsonl"
+CLAUDE_FILE = OUT_DIR / "claude-statusline.json"
+
+
+def now():
+    return int(time.time())
+
+
+def window(used, minutes, resets_at):
+    return {"usedPercent": used, "windowMinutes": minutes, "resetsAt": resets_at}
+
+
+# ------------------------------------------------------------------ Codex
+def codex_live(timeout=20):
+    """codex app-server에 stdio JSON-RPC로 연결해 한도만 읽는다."""
+    proc = subprocess.Popen(
+        ["codex", "app-server", "--listen", "stdio://"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        text=True, encoding="utf-8", shell=(os.name == "nt"),
+    )
+    got = {}
+
+    def reader():
+        for line in proc.stdout:
+            try:
+                o = json.loads(line)
+            except Exception:
+                continue
+            if o.get("id") in (1, 2):
+                got[o["id"]] = o
+
+    threading.Thread(target=reader, daemon=True).start()
+
+    def send(obj):
+        proc.stdin.write(json.dumps(obj) + "\n")
+        proc.stdin.flush()
+
+    try:
+        send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"clientInfo": {"name": "agent-usage", "title": "agent usage", "version": "0.1.0"}}})
+        t0 = time.time()
+        while 1 not in got and time.time() - t0 < timeout:
+            time.sleep(0.2)
+        if 1 not in got:
+            raise RuntimeError("initialize 응답 없음")
+        send({"jsonrpc": "2.0", "method": "initialized"})
+        send({"jsonrpc": "2.0", "id": 2, "method": "account/rateLimits/read"})
+        while 2 not in got and time.time() - t0 < timeout:
+            time.sleep(0.2)
+        if 2 not in got or "result" not in got[2]:
+            raise RuntimeError("rateLimits 응답 없음: " + json.dumps(got.get(2), ensure_ascii=False)[:200])
+        return got[2]["result"]
+    finally:
+        try:
+            if os.name == "nt":  # shell=True라 cmd 래퍼만 죽지 않도록 프로세스 트리째 종료한다
+                subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True)
+            else:
+                proc.terminate()
+        except Exception:
+            pass
+
+
+def codex_from_sessions():
+    root = os.path.expanduser("~/.codex/sessions")
+    files = sorted(glob.glob(root + "/**/rollout-*.jsonl", recursive=True), key=os.path.getmtime, reverse=True)[:6]
+    best = None
+    for f in files:
+        size = os.path.getsize(f)
+        with open(f, "rb") as fh:
+            fh.seek(max(0, size - 400000))
+            tail = fh.read().decode("utf-8", "ignore").splitlines()
+        for line in reversed(tail):
+            if '"rate_limits"' not in line:
+                continue
+            try:
+                o = json.loads(line)
+            except Exception:
+                continue
+            p = o.get("payload", {})
+            if p.get("type") == "token_count" and p.get("rate_limits"):
+                ts = o.get("timestamp", "")
+                if best is None or ts > best[0]:
+                    best = (ts, p["rate_limits"])
+                break
+    return best
+
+
+def collect_codex(live=True):
+    out = {"tool": "Codex", "source": None, "error": None}
+    if live:
+        try:
+            res = codex_live()
+            rl = res["rateLimits"]
+            out.update(source="app-server(실시간)", capturedAt=now(), plan=rl.get("planType"),
+                       five=window(rl["primary"]["usedPercent"], rl["primary"]["windowDurationMins"], rl["primary"]["resetsAt"]),
+                       week=window(rl["secondary"]["usedPercent"], rl["secondary"]["windowDurationMins"], rl["secondary"]["resetsAt"]),
+                       credits=rl.get("credits"), limitReached=rl.get("rateLimitReachedType"), ordinaryUsageAllowed=res.get("ordinaryUsageAllowed"))
+            return out
+        except Exception as e:
+            out["error"] = f"실시간 조회 실패: {e}"
+    try:
+        best = codex_from_sessions()
+        if best:
+            ts, rl = best
+            import datetime
+            captured = int(datetime.datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp())
+            out.update(source="세션 기록(마지막 사용 시점)", capturedAt=captured, plan=rl.get("plan_type"),
+                       five=window(rl["primary"]["used_percent"], rl["primary"]["window_minutes"], rl["primary"]["resets_at"]),
+                       week=window(rl["secondary"]["used_percent"], rl["secondary"]["window_minutes"], rl["secondary"]["resets_at"]),
+                       credits=rl.get("credits"), limitReached=rl.get("rate_limit_reached_type"))
+    except Exception as e:
+        out["error"] = (out["error"] or "") + f" / 세션 기록 읽기 실패: {e}"
+    return out
+
+
+# ------------------------------------------------------------------ Claude Code
+def collect_claude():
+    out = {"tool": "Claude Code", "source": None, "error": None}
+    if not CLAUDE_FILE.exists():
+        out["error"] = "아직 상태 줄 스냅샷이 없다. Claude Code를 이 저장소에서 한 번 실행해 응답을 받으면 생긴다."
+        return out
+    try:
+        d = json.loads(CLAUDE_FILE.read_text(encoding="utf-8"))
+        rl = d.get("rate_limits") or {}
+        five, week = rl.get("five_hour"), rl.get("seven_day")
+        out.update(source="상태 줄 스냅샷", capturedAt=d.get("capturedAt"), model=(d.get("model") or {}).get("display_name"),
+                   five=window(five["used_percentage"], 300, five["resets_at"]) if five else None,
+                   week=window(week["used_percentage"], 10080, week["resets_at"]) if week else None)
+        if not (five or week):
+            out["error"] = "스냅샷에 rate_limits가 없다(claude.ai Pro·Max 구독자이고 첫 응답 뒤에만 나온다)."
+    except Exception as e:
+        out["error"] = f"스냅샷 읽기 실패: {e}"
+    return out
+
+
+# ------------------------------------------------------------------ OpenCode / Copilot
+def collect_opencode():
+    out = {"tool": "OpenCode (GitHub Copilot)", "source": "opencode stats", "error": None, "models": [], "capturedAt": now()}
+    try:
+        r = subprocess.run(["opencode", "stats", "--days", "30", "--models"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, shell=(os.name == "nt"))
+        text = r.stdout
+        out["raw"] = text.strip()[:1500]
+        out["noUsage"] = "no model usage" in text.lower()
+    except Exception as e:
+        out["error"] = f"opencode stats 실패: {e}"
+    try:
+        r = subprocess.run(["opencode", "models"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, shell=(os.name == "nt"))
+        out["models"] = [m for m in r.stdout.split() if m.startswith("github-copilot/claude")]
+    except Exception:
+        pass
+    out["note"] = "Copilot 프리미엄 요청의 남은 양은 이 PC에서 조회할 수 없다. GitHub 설정의 Copilot 사용량 페이지를 본다."
+    out["link"] = "https://github.com/settings/billing/premium_requests_usage"
+    return out
+
+
+# ------------------------------------------------------------------ Antigravity (agy)
+AGY_GROUPS = {"Gemini Models": "Gemini 모델(Flash·Pro)", "Claude and GPT models": "Claude·GPT 모델(Opus·Sonnet·GPT-OSS)",
+              "Gemini 4 Argon": "Gemini 4 Argon(따로 세는 주간 한도)"}
+
+
+def iso_epoch(s):
+    import datetime
+    return int(datetime.datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp())
+
+
+def agy_command(slash, timeout=60):
+    """`agy -p /quota`처럼 슬래시 명령을 비대화식으로 돌린다. 모델을 부르지 않아 토큰을 쓰지 않는다(약 5초)."""
+    r = subprocess.run(["agy", "-p", slash, "--output-format", "json"], capture_output=True, text=True, encoding="utf-8",
+                       errors="replace", timeout=timeout, shell=(os.name == "nt"))
+    return json.loads(r.stdout)
+
+
+def collect_antigravity():
+    """Antigravity CLI(agy)의 `/quota`: 모델 묶음마다 5시간·주간 한도의 남은 비율과 초기화 시각(실시간).
+    five/week에는 기본 모델(Gemini 4 Argon)이 쓰는 한도를 넣는다: 5시간 = Gemini 묶음, 주간 = Gemini 묶음과 Argon 주간 중 더 많이 쓴 쪽."""
+    out = {"tool": "Antigravity", "source": "agy /quota(실시간, 토큰 안 씀)", "error": None, "capturedAt": now(), "groups": []}
+    try:
+        data = agy_command("/quota")["command"]["data"]
+        for g in data.get("groups", []):
+            row = {"name": g["name"], "label": AGY_GROUPS.get(g["name"], g["name"]), "five": None, "week": None}
+            for b in g.get("buckets", []):
+                w = window(round((1 - float(b["remaining_fraction"])) * 100, 1), 300 if b["window"] == "5h" else 10080, iso_epoch(b["reset_time"]))
+                row["five" if b["window"] == "5h" else "week"] = w
+            out["groups"].append(row)
+        gem = next((g for g in out["groups"] if g["name"] == "Gemini Models"), None)
+        argon = next((g for g in out["groups"] if g["name"] == "Gemini 4 Argon"), None)
+        if gem:
+            out["five"] = gem["five"]
+            weeks = [w for w in (gem["week"], argon and argon["week"]) if w]
+            out["week"] = max(weeks, key=lambda w: w["usedPercent"]) if weeks else None
+    except Exception as e:
+        out["error"] = f"agy /quota 실패: {e}"
+    try:
+        cr = agy_command("/credits")
+        text = cr.get("response", "")
+        m = re.search(r"Remaining credits\s+(\S+)", text)
+        out["credits"] = m.group(1) if m else None
+    except Exception:
+        pass
+    try:
+        settings = json.loads((Path.home() / ".gemini" / "antigravity-cli" / "settings.json").read_text(encoding="utf-8"))
+        out["model"] = settings.get("model")
+    except Exception:
+        pass
+    return out
+
+
+# ------------------------------------------------------------------ 기본 모델·effort 설정
+def read_json(path):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def agent_settings():
+    """각 AI가 새 세션을 열 때 쓰는 기본 모델과 effort(추론 강도). 설정 파일에서 그 키만 읽는다(로그인 정보는 읽지 않는다).
+    세션마다 --model·--effort로 바꿀 수 있어 실제 값은 '지금 돌아가는 것'의 세션 줄(명령줄)에 따로 보인다."""
+    home = Path.home()
+    out = {}
+    # Claude Code: ~/.claude/settings.json의 model·effortLevel(/effort가 저장), 환경 변수 CLAUDE_CODE_EFFORT_LEVEL이 우선
+    s = read_json(home / ".claude" / "settings.json") or {}
+    env_effort = os.environ.get("CLAUDE_CODE_EFFORT_LEVEL")
+    out["claude"] = {"model": s.get("model") or "기본값", "effort": env_effort or s.get("effortLevel") or "기본값(설정 없음)",
+                     "source": "~/.claude/settings.json" + (" · CLAUDE_CODE_EFFORT_LEVEL" if env_effort else "")}
+    # Codex: ~/.codex/config.toml의 model·model_reasoning_effort(프로필을 쓰면 그 값이 우선)
+    try:
+        import tomllib
+        c = tomllib.loads((home / ".codex" / "config.toml").read_text(encoding="utf-8"))
+        prof = (c.get("profiles") or {}).get(c.get("profile") or "", {})
+        out["codex"] = {"model": prof.get("model") or c.get("model") or "기본값", "effort": prof.get("model_reasoning_effort") or c.get("model_reasoning_effort") or "기본값",
+                        "source": "~/.codex/config.toml" + (f" · 프로필 {c['profile']}" if c.get("profile") else "")}
+    except Exception as e:
+        out["codex"] = {"model": None, "effort": None, "source": f"config.toml 읽기 실패: {e}"}
+    # Antigravity: ~/.gemini/antigravity-cli/settings.json의 model. effort는 모델 이름의 괄호(Low·Medium·High)
+    a = read_json(home / ".gemini" / "antigravity-cli" / "settings.json") or {}
+    m = re.match(r"^(.*?)\s*\((\w+)\)\s*$", a.get("model") or "")
+    out["antigravity"] = {"model": m.group(1) if m else (a.get("model") or "기본값"), "effort": m.group(2) if m else "기본값",
+                          "source": "~/.gemini/antigravity-cli/settings.json"}
+    # OpenCode: 마지막으로 고른 모델과 그 모델의 variant(추론 강도)
+    o = read_json(home / ".local" / "state" / "opencode" / "model.json") or {}
+    recent = (o.get("recent") or [{}])[0]
+    key = f"{recent.get('providerID')}/{recent.get('modelID')}" if recent.get("modelID") else None
+    out["opencode"] = {"model": key or "기본값", "effort": (o.get("variant") or {}).get(key) or "기본값", "source": "~/.local/state/opencode/model.json(최근 선택)"}
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--print", action="store_true")
+    ap.add_argument("--skip-codex", action="store_true", help="Codex 앱 서버 조회를 건너뛴다(세션 기록만)")
+    args = ap.parse_args()
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    snap = {"generatedAt": now(), "codex": collect_codex(live=not args.skip_codex), "claude": collect_claude(), "opencode": collect_opencode(),
+            "antigravity": collect_antigravity()}
+    try:
+        for k, v in agent_settings().items():
+            snap[k]["config"] = v
+        # Claude 설정은 별칭(opus)이라 상태 줄이 본 실제 모델 이름을 덧붙인다
+        shown = snap["claude"].get("model")
+        if shown and snap["claude"]["config"].get("model") not in (None, shown):
+            snap["claude"]["config"]["model"] = f'{snap["claude"]["config"]["model"]} → {shown}'
+    except Exception as e:
+        snap["configError"] = str(e)
+    SNAPSHOT.write_text(json.dumps(snap, ensure_ascii=False, indent=2), encoding="utf-8")
+    with HISTORY.open("a", encoding="utf-8") as h:
+        compact = {"t": snap["generatedAt"]}
+        for k in ("codex", "claude", "antigravity"):
+            v = snap[k]
+            compact[k] = {"five": (v.get("five") or {}).get("usedPercent"), "week": (v.get("week") or {}).get("usedPercent")}
+        h.write(json.dumps(compact) + "\n")
+    if args.print:
+        print(json.dumps(snap, ensure_ascii=False, indent=2))
+    else:
+        for k in ("codex", "claude", "antigravity"):
+            v = snap[k]
+            f, w = v.get("five"), v.get("week")
+            print(f"{v['tool']:12} 5시간 {f['usedPercent'] if f else '-'}% · 주간 {w['usedPercent'] if w else '-'}% · {v.get('source')}" + (f" · {v['error']}" if v.get("error") else ""))
+        print(f"OpenCode     {'사용 기록 없음' if snap['opencode'].get('noUsage') else '사용 기록 있음'} · 모델 {len(snap['opencode']['models'])}개")
+
+
+if __name__ == "__main__":
+    main()

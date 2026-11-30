@@ -1,0 +1,52 @@
+# AI Usage Tray
+
+[한국어](README.md)
+
+Track usage limits and active tasks for Claude Code, Codex, and Antigravity from a desktop widget and system tray.
+
+![Full widget in Korean and English, and compact widget in Korean](docs/widget-preview.png)
+
+The screenshots use sample data. [Browser dashboard preview](docs/dashboard-preview.png)
+
+## Install on Windows
+
+1. Download `AI-Usage-Tray-Setup-x64.exe` from the [latest release](https://github.com/hoyo870/agent-usage-tray/releases/latest).
+2. Quit any running copy from the tray menu, then run the installer. **Launch at login** is enabled on a fresh install. Upgrades keep the existing selection.
+3. Open the tray menu using the rabbit and bar-chart icon in the Windows notification area. If the icon is hidden, expand the system tray overflow.
+
+The Windows x64 installer includes Electron and Python. To look up usage for an agent, install its CLI and sign in using that CLI. You can use AI Usage Tray with any subset of the three agents.
+
+## Use the widget and tray
+
+- Drag the top of the widget to move it. The chevron switches between full view and compact view. Full view shows task titles and five-hour usage. Compact view shows the three agents, their status, and usage.
+- Click an agent card to bring its desktop app forward or launch it. A completion highlight stays visible until the desktop app is detected in the foreground. The desktop app action requires a graphical app.
+- The tray shows five-hour and seven-day usage. Usage refreshes every 10 minutes. Select **Refresh now** to check manually.
+- Select **Language** from the tray menu to switch between English and Korean. Use **Open dashboard** to see available model, reasoning effort, and reset times.
+- **Completion alerts** use local session events. The available task states and completion events depend on the agent.
+
+A number prefixed with `~` is a saved reading. A dash means usage is unavailable. Task titles and state come from local agent records. The browser dashboard is served on the local computer.
+
+## Build
+
+Use Python 3.12 or newer for development builds. On Windows, pass [rcedit](https://github.com/electron/rcedit/releases) and [NSIS](https://nsis.sourceforge.io/Download) to build the x64 installer.
+
+```powershell
+python -B tray/build.py windows-x64 --resource-editor "C:\path\rcedit-x64.exe" --installer "C:\path\makensis.exe"
+```
+
+### macOS
+
+**Verification status** Package structure and integrity were checked for the Apple Silicon and Intel ZIPs. Installing and running the app on a Mac remain unverified.
+
+On macOS, run the command for your architecture. `--mac-pkg` uses macOS `pkgbuild`. The `.app` ZIP can also be created in WSL by passing a Linux `rcodesign` executable via `--signer`. The build uses ad-hoc signing. Developer ID signing and Apple notarization are separate.
+
+```sh
+python3 -B tray/build.py mac-arm64 --mac-pkg
+python3 -B tray/build.py mac-x64 --mac-pkg
+```
+
+The build checks Electron and Python downloads against pinned SHA-256 digests. Output goes to `tray/dist/`. Run `python -B server.py --open` to open just the local dashboard from source.
+
+## License
+
+Project code is released under the [MIT license](LICENSE). See the [third-party notices](THIRD_PARTY_NOTICES.md) for bundled components and the quota reader. AI Usage Tray is an independent project.

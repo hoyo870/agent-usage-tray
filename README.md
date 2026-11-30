@@ -1,0 +1,57 @@
+# AI Usage Tray
+
+[English](README.en.md)
+
+Claude Code, Codex, Antigravity의 사용 한도와 작업 상태를 한 화면에서 확인하는 데스크톱 앱입니다.
+
+![한국어·영어 전체 보기와 한국어 간소화 보기](docs/widget-preview.png)
+
+예시 데이터로 렌더링한 화면입니다. [브라우저 대시보드 예시](docs/dashboard-preview.png)
+
+## Windows 설치
+
+1. [최신 릴리스](https://github.com/hoyo870/agent-usage-tray/releases/latest)에서 `AI-Usage-Tray-Setup-x64.exe`를 받습니다.
+2. 실행 중인 AI Usage Tray를 트레이 메뉴에서 종료한 뒤 설치 마법사를 실행합니다. **로그인 시 자동 실행**은 새로 설치할 때 기본으로 선택되어 있으며, 업데이트 설치에서는 기존 선택을 유지합니다.
+3. 앱을 실행하면 작업표시줄 알림 영역에 토끼와 막대그래프 모양의 아이콘이 표시됩니다. 아이콘이 보이지 않으면 작업표시줄에서 숨겨진 아이콘을 펼쳐 확인하세요.
+
+설치본은 Windows x64용이며, 앱 실행에 필요한 Electron과 Python을 포함합니다. 각 서비스의 사용량을 조회하려면 해당 서비스의 CLI가 설치되어 있고 로그인되어 있어야 합니다. 첫 실행에서 앱이 설치된 CLI를 찾고, 발견하지 못한 에이전트는 **미설치**로 표시합니다.
+
+## 사용 방법
+
+- **미니 위젯**에서 에이전트별 최근 작업명, 작업 상태, 5시간 사용률을 확인합니다. 상단을 드래그해 위치를 옮기고, 화살표 버튼으로 전체 보기와 간소화 보기를 전환할 수 있습니다. 위젯을 숨기거나 다시 열려면 트레이 메뉴의 **미니 위젯**을 사용하세요.
+- **에이전트 카드**를 클릭하면 해당 데스크톱 앱을 열거나 열린 창으로 전환합니다. 앱이 감지한 완료 작업은 해당 에이전트의 데스크톱 앱을 확인할 때까지 카드 테두리에 표시됩니다. CLI만 설치된 경우에는 앱 전환을 할 수 없습니다.
+- **트레이 메뉴**에서 5시간·7일 사용률을 확인합니다. 사용량은 10분마다 갱신되며, **지금 새로고침**으로 즉시 조회할 수 있습니다. 트레이 아이콘을 우클릭한 뒤 **표시 언어 / Language**에서 한국어 또는 영어를 고를 수 있습니다.
+- **대시보드**는 위젯의 브라우저 아이콘 또는 트레이 메뉴의 **대시보드 열기**로 엽니다. 에이전트에서 확인 가능한 모델, 추론 레벨, 초기화 시각과 모델별 한도를 표시합니다.
+- **완료 알림**을 켜면 감지한 작업 완료를 운영체제 알림으로 표시합니다. 작업 상태와 알림은 각 에이전트가 남기는 로컬 기록에 따라 달라집니다.
+
+위젯의 `~` 표시는 마지막으로 저장한 사용률이고, `—`는 표시할 사용률이 없는 상태입니다. 사용률 조회에는 로그인된 CLI가 쓰이고, 작업 정보는 이 PC의 에이전트 기록에서 읽습니다. 앱이 제공하는 브라우저 대시보드는 로컬 주소에서 열립니다.
+
+## macOS 빌드
+
+**검증 상태** Apple Silicon과 Intel용 ZIP의 패키지 구조와 무결성을 확인했습니다. 실제 Mac에서의 설치와 실행은 검증하지 못했습니다.
+
+현재 배포 설치본은 Windows x64용입니다. 아래 명령으로 Mac에서 Apple Silicon 또는 Intel용 `.app` ZIP과 `.pkg`를 만들 수 있습니다. 빌드 결과는 `tray/dist/`에 저장됩니다.
+
+```sh
+# Apple Silicon
+python3 -B tray/build.py mac-arm64 --mac-pkg
+
+# Intel
+python3 -B tray/build.py mac-x64 --mac-pkg
+```
+
+`.app` ZIP은 WSL에서도 생성할 수 있습니다. 이 경우 `--signer`에 Linux용 `rcodesign` 실행 파일을 지정합니다. `.pkg`는 macOS의 `pkgbuild`로 만듭니다. 현재 스크립트의 Mac 앱 서명은 개발용 ad-hoc 서명입니다. Developer ID 서명과 Apple 공증은 별도입니다.
+
+## Windows 설치본 빌드
+
+개발 환경에 Python 3.12 이상과 [rcedit](https://github.com/electron/rcedit/releases), [NSIS](https://nsis.sourceforge.io/Download)를 준비한 뒤 프로젝트 루트에서 실행합니다.
+
+```powershell
+python -B tray/build.py windows-x64 --resource-editor "C:\path\rcedit-x64.exe" --installer "C:\path\makensis.exe"
+```
+
+빌드 스크립트는 Electron과 Python 배포 파일의 SHA-256을 검증합니다. 설치 마법사와 개발용 ZIP은 `tray/dist/`에 저장됩니다. 브라우저 대시보드만 개발 환경에서 열려면 `python -B server.py --open`을 실행하세요.
+
+## 라이선스
+
+프로젝트 코드는 [MIT 라이선스](LICENSE)를 따릅니다. 포함된 런타임과 수집 코드에 대한 설명은 [제3자 고지](THIRD_PARTY_NOTICES.md)에서 확인할 수 있습니다. AI Usage Tray는 각 에이전트 제공사와 독립적인 프로젝트입니다.

@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>에이전트 사용량</title>
+  <link rel="stylesheet" href="/mini.css">
+  <script src="/mini.js" defer></script>
+</head>
+<body>
+  <main>
+    <header>
+      <img class="mascot" src="/mini-icon.png" width="32" height="32" alt="">
+      <div class="heading">
+        <h1>에이전트 사용량</h1>
+        <p id="summary" role="status"><span>작업 확인 중</span></p>
+      </div>
+      <div class="controls">
+        <button id="dashboard" type="button" title="대시보드 열기" aria-label="대시보드 열기">
+          <img src="/icons/open-dashboard.png" width="16" height="16" alt="">
+        </button>
+        <button id="density" type="button" title="간소화 보기" aria-label="간소화 보기" aria-expanded="true" aria-controls="agents">
+          <img src="/icons/chevron.png" width="16" height="16" alt="">
+        </button>
+      </div>
+    </header>
+
+    <p class="usage-caption">5시간 사용률</p>
+    <ul id="agents" aria-label="에이전트 상태"></ul>
+    <template id="agent">
+      <li>
+        <button class="agent-card" type="button">
+          <img class="provider-icon" alt="" width="21" height="21">
+          <strong class="provider-name"></strong>
+          <span class="state"></span>
+          <span class="work"></span>
+          <span class="usage" title="5시간 사용률">
+            <span class="usage-value"></span>
+            <meter min="0" max="100"></meter>
+          </span>
+        </button>
+      </li>
+    </template>
+  </main>
+</body>
+</html>
