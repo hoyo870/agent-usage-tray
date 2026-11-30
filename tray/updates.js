@@ -92,25 +92,29 @@ async function downloadUpdate(update, cache, request = fetch) {
   }
 }
 
-async function verifyInstaller(installer, tag, signer, run = runFile) {
-  if (!/^[a-f0-9]{64}$/.test(signer ?? '')) return false;
+async function verifyInstaller(installer, tag, signer = '', run = runFile) {
+  const requireSignature = Boolean(signer);
+  if (requireSignature && !/^[a-f0-9]{64}$/.test(signer)) return false;
   const powershell = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const signatureCheck = requireSignature ? `
+    $signature = Get-AuthenticodeSignature -LiteralPath $item.FullName
+    if ($signature.Status -ne 'Valid' -or !$signature.SignerCertificate) { exit 3 }
+    $digest = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($signature.SignerCertificate.RawData)).Replace('-', '')` : `
+    $digest = ''`;
   const command = `
     $ErrorActionPreference = 'Stop'
     $item = Get-Item -LiteralPath $env:AI_USAGE_TRAY_INSTALLER
-    $signature = Get-AuthenticodeSignature -LiteralPath $item.FullName
-    if ($signature.Status -ne 'Valid' -or !$signature.SignerCertificate) { exit 3 }
-    $digest = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($signature.SignerCertificate.RawData))
+    ${signatureCheck}
     $version = $item.VersionInfo
-    $output = [pscustomobject]@{ Signer = $digest.Replace('-', ''); Version = $version.ProductVersion; Product = $version.ProductName }
+    $output = [pscustomobject]@{ Signer = $digest; Version = $version.ProductVersion; Product = $version.ProductName }
     $output | ConvertTo-Json -Compress`;
   try {
     const { stdout } = await run(powershell, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', command], {
       env: { ...process.env, AI_USAGE_TRAY_INSTALLER: installer }, windowsHide: true, timeout: 25_000,
     });
     const result = JSON.parse(stdout);
-    return result.Product === 'AI Usage Tray' && result.Version === tag.replace(/^v/, '') &&
-      result.Signer?.toLowerCase() === signer;
+    const metadataValid = result.Product === 'AI Usage Tray' && result.Version === tag.replace(/^v/, '');
+    return metadataValid && (!requireSignature || result.Signer?.toLowerCase() === signer);
   } catch {
     return false;
   }

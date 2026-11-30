@@ -477,7 +477,6 @@ async function checkUpdates(interactive = false) {
     }
     const signer = (await fs.promises.readFile(path.join(__dirname, 'update-signer.txt'), 'utf8')
       .catch(error => { if (error.code !== 'ENOENT') throw error; return ''; })).trim().toLowerCase();
-    if (!signer) return await openManualUpdate(text);
     const choice = await dialog.showMessageBox({
       type: 'question', title: NAME, message: text.updateReady(availableUpdate.tag), detail: text.updatePrompt,
       buttons: [text.updateInstall, text.updateCancel], defaultId: 1, cancelId: 1,
