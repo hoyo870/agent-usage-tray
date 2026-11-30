@@ -12,6 +12,9 @@ contextBridge.exposeInMainWorld('usageMini', {
   onPowerPaused: callback => {
     ipcRenderer.on('usage-mini:power-paused', (_event, paused) => callback(Boolean(paused)));
   },
+  onUpdateProgress: callback => {
+    ipcRenderer.on('usage-mini:update-progress', (_event, progress) => callback(progress));
+  },
   dashboard: () => ipcRenderer.send('usage-mini:dashboard'),
   openAgent: provider => ipcRenderer.invoke('usage-mini:open-agent', provider),
   onPending: callback => {

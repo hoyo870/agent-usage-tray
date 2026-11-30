@@ -40,6 +40,9 @@ const trayCopy = {
     christmas: '크리스마스 테마', christmasModes: { auto: '자동 (12월 1~25일)', on: '항상 켜기', off: '끄기' },
     appVersion: version => `현재 버전 v${version}`,
     updateCheck: '앱 업데이트 확인', updateReady: tag => `앱 업데이트 ${tag}`, updateBusy: '업데이트 확인 또는 다운로드 중',
+    updateDownloading: percent => `업데이트 다운로드 중 (${percent}%)`,
+    updateVerifying: '설치본 검증 중...', updateInstalling: '설치 및 재시작 준비 중...',
+    updateStartedBody: tag => `${tag} 업데이트를 다운로드하고 있습니다. 완료되면 자동으로 재시작됩니다.`,
     updateCurrent: '최신 버전을 사용 중입니다.', updateInstall: '다운로드 및 설치', updateCancel: '나중에',
     updatePrompt: '설치가 완료되면 AI Usage Tray가 다시 열립니다.', updateError: '업데이트를 진행하지 못했습니다.',
     updateManual: 'GitHub에서 보기', updateUnsigned: '이 설치본은 앱에서 게시자 서명을 확인할 수 없습니다. GitHub 릴리스 페이지에서 직접 설치할 수 있습니다.',
@@ -61,6 +64,9 @@ const trayCopy = {
     christmas: 'Christmas theme', christmasModes: { auto: 'Automatic (December 1–25)', on: 'Always on', off: 'Off' },
     appVersion: version => `Current version v${version}`,
     updateCheck: 'Check for app updates', updateReady: tag => `Update available · ${tag}`, updateBusy: 'Checking or downloading update',
+    updateDownloading: percent => `Downloading update (${percent}%)`,
+    updateVerifying: 'Verifying installer...', updateInstalling: 'Preparing install and restart...',
+    updateStartedBody: tag => `Downloading ${tag}. AI Usage Tray will restart automatically when ready.`,
     updateCurrent: 'You have the latest version.', updateInstall: 'Download and install', updateCancel: 'Later',
     updatePrompt: 'AI Usage Tray will reopen after setup.', updateError: 'Could not complete the update.',
     updateManual: 'View on GitHub', updateUnsigned: 'The publisher signature could not be verified. You can install manually from the GitHub release page.',
@@ -99,6 +105,7 @@ let completionTimer;
 let updateTimer;
 let initialUpdateTimer;
 let updateInProgress = false;
+let updateProgress = null;
 let availableUpdate;
 let miniWindow;
 let miniVisible = true;
@@ -331,6 +338,7 @@ async function setMiniVisible(visible, save = true) {
         miniWindow.webContents.send('usage-mini:language', miniLanguage);
         miniWindow.webContents.send('usage-mini:christmas-theme', christmasTheme);
         miniWindow.webContents.send('usage-mini:power-paused', powerPaused);
+        if (updateProgress) miniWindow.webContents.send('usage-mini:update-progress', updateProgress);
         sendPendingCompletions();
       });
       miniWindow.on('close', event => {
@@ -415,7 +423,12 @@ function renderTray() {
   items.push({ type: 'separator' }, { label: text.appVersion(app.getVersion()), enabled: false });
   if (supportsUpdate()) {
     if (updateInProgress || availableUpdate) {
-      items.push({ label: updateInProgress ? text.updateBusy : text.updateReady(availableUpdate.tag), enabled: false });
+      const updateStatus = updateProgress?.stage === 'downloading'
+        ? text.updateDownloading(updateProgress.percent ?? 0)
+        : updateProgress?.stage === 'verifying' ? text.updateVerifying
+          : updateProgress?.stage === 'installing' ? text.updateInstalling
+            : updateInProgress ? text.updateBusy : text.updateReady(availableUpdate.tag);
+      items.push({ label: updateStatus, enabled: false });
     }
     items.push({ label: text.updateCheck, enabled: !updateInProgress, click: () => checkUpdates(true) });
   }
@@ -426,6 +439,12 @@ function renderTray() {
 function supportsUpdate() {
   return WINDOWS && process.arch === 'x64' && app.isPackaged &&
     fs.existsSync(path.join(path.dirname(process.execPath), 'Uninstall.exe'));
+}
+
+function setUpdateProgress(next, refreshMenu = false) {
+  updateProgress = next;
+  miniWindow?.webContents.send('usage-mini:update-progress', updateProgress);
+  if (refreshMenu) renderTray();
 }
 
 function setPowerPaused(paused) {
@@ -500,16 +519,32 @@ async function checkUpdates(interactive = false) {
       if (!stopping) await dialog.showMessageBox({ type: 'error', title: NAME, message: text.updateDiskSpace });
       return;
     }
-    const installer = await downloadUpdate(availableUpdate, cache);
+    setUpdateProgress({ stage: 'downloading', tag: availableUpdate.tag, percent: 0 }, true);
+    if (WINDOWS && !miniWindow?.isVisible()) {
+      tray?.displayBalloon({
+        title: text.updateReady(availableUpdate.tag), content: text.updateStartedBody(availableUpdate.tag),
+        iconType: 'info', largeIcon: false, noSound: true, respectQuietTime: true,
+      });
+    }
+    let lastMenuPercent = -10;
+    const installer = await downloadUpdate(availableUpdate, cache, fetch, ({ percent }) => {
+      if (stopping) return;
+      const shouldRenderMenu = percent >= lastMenuPercent + 10 || percent === 100;
+      if (shouldRenderMenu) lastMenuPercent = percent;
+      setUpdateProgress({ stage: 'downloading', tag: availableUpdate.tag, percent }, shouldRenderMenu);
+    });
     if (stopping) return;
+    setUpdateProgress({ stage: 'verifying', tag: availableUpdate.tag, percent: 100 }, true);
     const verification = await verifyInstaller(installer, availableUpdate.tag, signer);
     if (!verification.ok) {
       await fs.promises.rm(installer, { force: true });
+      setUpdateProgress(null, true);
       const detail = verification.reason === 'version_mismatch' ? text.updateVersionMismatch :
         verification.reason === 'verify_error' ? text.updateVerifyError : text.updateUnsigned;
       if (!stopping) await openManualUpdate(text, detail);
       return;
     }
+    setUpdateProgress({ stage: 'installing', tag: availableUpdate.tag, percent: 100 }, true);
     await handOffUpdate(cache, installer, availableUpdate.tag);
   } catch (error) {
     console.error('App update:', error.message);
@@ -518,7 +553,7 @@ async function checkUpdates(interactive = false) {
     }
   } finally {
     updateInProgress = false;
-    renderTray();
+    setUpdateProgress(null, true);
   }
 }
 

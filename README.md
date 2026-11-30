@@ -14,6 +14,7 @@ Claude Code, Codex, Antigravity의 사용 한도와 작업 상태를 한 화면�
 
 | 버전 | 주요 변경 |
 | --- | --- |
+| [v1.0.8](https://github.com/hoyo870/agent-usage-tray/releases/tag/v1.0.8) | 앱 내 업데이트 진행률 인디케이터 추가(미니 위젯 프로그레스 바, 트레이 메뉴 단계·퍼센트 표시, 위젯 숨김 시 알림), 트레이 모드에서 Codex 실시간 조회가 `saved`(회색)로 떨어지던 `creationflags` 중복 버그 수정. |
 | [v1.0.7](https://github.com/hoyo870/agent-usage-tray/releases/tag/v1.0.7) | 업그레이드 시 `resources\python` 잔여 파일 정리, 업데이트 실패 원인별 안내·디스크 여유 공간 사전 검사·GitHub ETag 캐싱, 화면 잠금/절전 시 크리스마스 눈 애니메이션 자동 일시정지, 로컬 대시보드 브라우저 호환성 보완. |
 | [v1.0.6](https://github.com/hoyo870/agent-usage-tray/releases/tag/v1.0.6) | 미서명 Windows x64 릴리스에서도 GitHub HTTPS·SHA‑256·버전 검증 후 앱 내 자동 다운로드·설치·재시작 지원. |
 | [v1.0.5](https://github.com/hoyo870/agent-usage-tray/releases/tag/v1.0.5) | 크리스마스 테마(12월 자동·수동, 눈 내림과 산타 토끼), Claude API 오류·오래된 입력 대기 보정, 로컬 서버 인증·서브프로세스 보안 강화, 중복 스캔·메모리 누수·업그레이드 잔여 파일 정리. |

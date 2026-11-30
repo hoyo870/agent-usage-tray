@@ -17,6 +17,10 @@ const copy = {
     appRunning: '앱이 이미 실행 중',
     geminiOpened: 'Gemini 열림', geminiOpening: 'Gemini 여는 중',
     reset: '한도 재설정', dismiss: '확인', dismissReset: '한도 재설정 알림 닫기',
+    updating: tag => `업데이트 ${tag}`,
+    updateDownloading: percent => `다운로드 중 · ${percent}%`,
+    updateVerifying: '설치본 검증 중...',
+    updateInstalling: '설치 및 재시작 중...',
   },
   en: {
     title: 'Agent Usage', agents: 'Agent status', dashboard: 'Open dashboard',
@@ -34,6 +38,10 @@ const copy = {
     appRunning: 'App already running',
     geminiOpened: 'Gemini opened', geminiOpening: 'Opening Gemini',
     reset: 'Usage limits reset', dismiss: 'OK', dismissReset: 'Dismiss usage limit reset notice',
+    updating: tag => `Updating ${tag}`,
+    updateDownloading: percent => `Downloading · ${percent}%`,
+    updateVerifying: 'Verifying...',
+    updateInstalling: 'Installing & restarting...',
   },
 };
 const resetFormats = Object.fromEntries(Object.keys(copy).map(locale => [
@@ -58,6 +66,7 @@ let launchMessage;
 let launchMessageTimer;
 let quotaResetNotice;
 let quotaResetTimer;
+let updateProgress = null;
 const main = document.querySelector('main');
 const setChristmasSnow = createChristmasSnow(document.querySelector('#christmas-snow'));
 const heading = document.querySelector('h1');
@@ -75,6 +84,10 @@ const resetNotice = document.querySelector('#quota-reset-notice');
 const resetHeading = document.querySelector('#quota-reset-heading');
 const resetList = document.querySelector('#quota-reset-list');
 const resetDismiss = document.querySelector('#quota-reset-dismiss');
+const updateBanner = document.querySelector('#update-progress-banner');
+const updateTitle = document.querySelector('#update-progress-title');
+const updateDetail = document.querySelector('#update-progress-detail');
+const updateBarFill = document.querySelector('#update-bar-fill');
 const rows = {};
 
 for (const [key, name] of Object.entries(names)) {
@@ -282,6 +295,22 @@ function dismissQuotaResetNotice() {
   renderRabbit(copy[language]);
 }
 
+function renderUpdateProgress() {
+  if (!updateBanner) return;
+  if (!updateProgress) {
+    updateBanner.hidden = true;
+    return;
+  }
+  const text = copy[language];
+  const percent = Math.max(0, Math.min(100, Number(updateProgress.percent ?? 0)));
+  updateBanner.hidden = false;
+  updateTitle.textContent = text.updating(updateProgress.tag ?? '');
+  updateDetail.textContent = updateProgress.stage === 'verifying' ? text.updateVerifying
+    : updateProgress.stage === 'installing' ? text.updateInstalling
+      : text.updateDownloading(percent);
+  updateBarFill.style.width = `${percent}%`;
+}
+
 function renderLayout() {
   const text = copy[language];
   document.documentElement.lang = language;
@@ -295,6 +324,7 @@ function renderLayout() {
   main.dataset.compact = compact;
   render();
   renderQuotaResetNotice();
+  renderUpdateProgress();
 }
 
 let loading = false;
@@ -327,6 +357,10 @@ window.usageMini?.onChristmasTheme?.(next => {
 window.usageMini?.onPowerPaused?.(paused => {
   powerPaused = Boolean(paused);
   render();
+});
+window.usageMini?.onUpdateProgress?.(progress => {
+  updateProgress = progress || null;
+  renderUpdateProgress();
 });
 densityButton.addEventListener('click', () => {
   compact = !compact;

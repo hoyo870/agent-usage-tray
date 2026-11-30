@@ -48,6 +48,15 @@
       </div>
       <button id="quota-reset-dismiss" type="button">확인</button>
     </aside>
+    <aside id="update-progress-banner" role="status" aria-live="polite" hidden>
+      <div class="update-header">
+        <strong id="update-progress-title">업데이트 중</strong>
+        <span id="update-progress-detail">0%</span>
+      </div>
+      <div class="update-bar" aria-hidden="true">
+        <div id="update-bar-fill"></div>
+      </div>
+    </aside>
     <template id="agent">
       <li>
         <button class="agent-card" type="button">

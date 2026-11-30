@@ -14,6 +14,7 @@ The screenshots use sample data. [Browser dashboard preview](docs/dashboard-prev
 
 | Version | Highlights |
 | --- | --- |
+| [v1.0.8](https://github.com/hoyo870/agent-usage-tray/releases/tag/v1.0.8) | Added in-app update progress indicator (mini widget progress bar, live tray menu percentage/stage status, and tray balloon notice when hidden), and fixed duplicate `creationflags` in tray mode that caused Codex live usage to fall back to muted saved state. |
 | [v1.0.7](https://github.com/hoyo870/agent-usage-tray/releases/tag/v1.0.7) | Clean `resources\python` on NSIS upgrades, structured update verification errors with free-disk precheck and GitHub ETag caching, pause Christmas snow on screen lock/suspend, and improved local browser compatibility for `/api/usage`. |
 | [v1.0.6](https://github.com/hoyo870/agent-usage-tray/releases/tag/v1.0.6) | Enabled in-app download, silent install, and restart for unsigned Windows x64 releases after verifying GitHub HTTPS, SHA‑256, and installer version metadata. |
 | [v1.0.5](https://github.com/hoyo870/agent-usage-tray/releases/tag/v1.0.5) | Christmas theme (auto Dec 1–25 or manual, falling snow and Santa rabbit), improved Claude API error and stale waiting detection, hardened localhost auth and subprocess safety, reduced polling/memory overhead, and cleaner Windows upgrades. |

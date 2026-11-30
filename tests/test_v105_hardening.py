@@ -68,6 +68,16 @@ class ParserFixtureTests(unittest.TestCase):
         self.assertEqual(card["scope"], "Claude · GPT 모델")
         self.assertEqual(card["windows"][0]["usedPercent"], 55)
 
+    def test_hidden_collector_popen_accepts_explicit_creationflags(self):
+        proc = server.HiddenCollectorProcess.Popen(
+            [sys.executable, "-c", "print('ok')"],
+            stdout=server.HiddenCollectorProcess.PIPE,
+            text=True,
+            creationflags=getattr(server.subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        out, _ = proc.communicate(timeout=5)
+        self.assertEqual(out.strip(), "ok")
+
 
 class CompletionAndActivityTests(unittest.TestCase):
     def test_notified_fifo_cap_and_checkpoint_roundtrip(self):

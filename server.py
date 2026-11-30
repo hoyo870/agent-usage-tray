@@ -76,7 +76,8 @@ class HiddenCollectorProcess:
 
     @staticmethod
     def Popen(*args, **kwargs):
-        return subprocess.Popen(*args, creationflags=subprocess.CREATE_NO_WINDOW, **kwargs)
+        kwargs.setdefault("creationflags", subprocess.CREATE_NO_WINDOW)
+        return subprocess.Popen(*args, **kwargs)
 
     @staticmethod
     def run(*args, **kwargs):

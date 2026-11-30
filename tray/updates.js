@@ -93,7 +93,7 @@ async function fetchInstaller(url, request) {
   throw new Error('Too many installer redirects');
 }
 
-async function downloadUpdate(update, cache, request = fetch) {
+async function downloadUpdate(update, cache, request = fetch, onProgress = null) {
   await fs.mkdir(cache, { recursive: true });
   const installer = path.join(cache, INSTALLER);
   const partial = path.join(cache, `${INSTALLER}.partial`);
@@ -101,6 +101,19 @@ async function downloadUpdate(update, cache, request = fetch) {
     const body = await fetchInstaller(update.url, request);
     const sha256 = createHash('sha256');
     let bytes = 0;
+    let lastPercent = -1;
+    let lastReportedAt = 0;
+    const report = (force = false) => {
+      if (typeof onProgress !== 'function' || !update.bytes) return;
+      const percent = Math.min(100, Math.floor((bytes * 100) / update.bytes));
+      const now = Date.now();
+      if (force || (percent !== lastPercent && now - lastReportedAt >= 120)) {
+        lastPercent = percent;
+        lastReportedAt = now;
+        onProgress({ percent, receivedBytes: bytes, totalBytes: update.bytes });
+      }
+    };
+    report(true);
     const file = await fs.open(partial, 'w', 0o600);
     try {
       for await (const chunk of body) {
@@ -108,10 +121,12 @@ async function downloadUpdate(update, cache, request = fetch) {
         if (bytes > update.bytes) throw new Error('Installer is larger than expected');
         sha256.update(chunk);
         await file.writeFile(chunk);
+        report();
       }
     } finally {
       await file.close();
     }
+    report(true);
     if (bytes !== update.bytes || sha256.digest('hex') !== update.sha256) {
       throw new Error('Installer SHA-256 or size does not match');
     }
