@@ -181,7 +181,7 @@ def build(target, cache, output, collector, signer, resource_editor, installer, 
 
         app = resources / "app"
         app.mkdir()
-        for name in ("main.js", "package.json", "mini-preload.js", "quota-resets.js", "updates.js"):
+        for name in ("main.js", "package.json", "mini-preload.js", "pet-preload.js", "quota-resets.js", "updates.js"):
             shutil.copy2(HERE / name, app)
         if windows:
             shutil.copy2(HERE / "update-worker.py", app)
@@ -195,9 +195,11 @@ def build(target, cache, output, collector, signer, resource_editor, installer, 
         dashboard = resources / "dashboard"
         dashboard.mkdir()
         for name in ("server.py", "completions.py", "activity.py", "desktop_agents.py", "index.html", "style.css", "app.js",
-                     "mini.html", "mini.css", "mini.js", "mini-rabbit.js", "mini-snow.js"):
+                     "mini.html", "mini.css", "mini.js", "mini-rabbit.js", "mini-snow.js",
+                     "pet.html", "pet.css", "pet.js"):
             shutil.copy2(ROOT / name, dashboard)
         shutil.copytree(ROOT / "icons", dashboard / "icons")
+        shutil.copytree(ROOT / "pets", dashboard / "pets")
         (dashboard / "collector").mkdir()
         for name in ("collect.py", "stdio_utf8.py"):
             shutil.copy2(collector / name, dashboard / "collector")

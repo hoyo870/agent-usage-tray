@@ -6,7 +6,14 @@ Track usage limits and active tasks for Claude Code, Codex, and Antigravity from
 
 ![Korean full widget and English compact widget showing the pixel rabbit and next recharge](docs/widget-preview.png)
 
-The screenshots use sample data. [Browser dashboard preview](docs/dashboard-preview.png)
+The screenshots use sample data.
+
+<details>
+<summary>Browser dashboard preview</summary>
+
+![Browser dashboard preview](docs/dashboard-preview.png)
+
+</details>
 
 ![Pixel robot rabbit animations for idle, working, input needed, completion, and recharge](docs/rabbit_state.gif)
 

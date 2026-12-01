@@ -12,6 +12,15 @@ const NAME = 'AI Usage Tray';
 const USAGE_REFRESH_OPTIONS = [1, 3, 5, 10];
 const DEFAULT_USAGE_REFRESH_MINUTES = 5;
 const CHRISTMAS_THEMES = ['auto', 'on', 'off'];
+const PET_MODES = ['off', 'rabbit', 'cat'];
+const PET_SIZE = 128;
+const PET_AUTONOMOUS_ACTIONS = [
+  { action: 'walk', weight: 0.30 },
+  { action: 'look', weight: 0.20 },
+  { action: 'groom', weight: 0.18 },
+  { action: 'play', weight: 0.16 },
+  { action: 'sleep', weight: 0.16 },
+];
 const COMPLETION_INTERVAL = 5000;
 const UPDATE_CHECK_INTERVAL = 60 * 60_000;
 const MINI_WIDTH = 270;
@@ -38,6 +47,13 @@ const trayCopy = {
     refresh: '지금 새로고침', mini: '미니 위젯', dashboard: '대시보드 열기', notifications: '완료 알림',
     startup: '로그인 시 자동 실행', language: '표시 언어', quit: '종료',
     christmas: '크리스마스 테마', christmasModes: { auto: '자동 (12월 1~25일)', on: '항상 켜기', off: '끄기' },
+    pet: '데스크톱 펫', petModes: { off: '끄기', rabbit: '흰색 아기 토끼', cat: '검은색 아기 고양이' },
+    petBubble: {
+      waiting: name => `${name} 대기중?`,
+      done: name => `${name} 완료!`,
+      charging: () => '한도 충전 ⚡',
+      working: name => `${name} 작업중…`,
+    },
     appVersion: version => `현재 버전 v${version}`,
     updateCheck: '앱 업데이트 확인', updateReady: tag => `앱 업데이트 ${tag}`, updateBusy: '업데이트 확인 또는 다운로드 중',
     updateDownloading: percent => `업데이트 다운로드 중 (${percent}%)`,
@@ -62,6 +78,13 @@ const trayCopy = {
     refresh: 'Refresh now', mini: 'Mini widget', dashboard: 'Open dashboard', notifications: 'Completion alerts',
     startup: 'Launch at login', language: 'Language', quit: 'Quit',
     christmas: 'Christmas theme', christmasModes: { auto: 'Automatic (December 1–25)', on: 'Always on', off: 'Off' },
+    pet: 'Desktop pet', petModes: { off: 'Off', rabbit: 'Baby white rabbit', cat: 'Baby black cat' },
+    petBubble: {
+      waiting: name => `${name} waiting?`,
+      done: name => `${name} done!`,
+      charging: () => 'Quota reset ⚡',
+      working: name => `${name} working…`,
+    },
     appVersion: version => `Current version v${version}`,
     updateCheck: 'Check for app updates', updateReady: tag => `Update available · ${tag}`, updateBusy: 'Checking or downloading update',
     updateDownloading: percent => `Downloading update (${percent}%)`,
@@ -112,6 +135,24 @@ let miniVisible = true;
 let miniLanguage;
 let miniCompact = false;
 let christmasTheme = 'auto';
+let petMode = 'rabbit';
+let petWindow;
+let petAttached = true;
+let petOffsetX = 82;
+let petCustomPos = null;
+let petDragging = false;
+let petFacing = 1;
+let petAction = 'idle';
+let petLastAction = 'idle';
+let petActivityStreak = 0;
+let petWalking = false;
+let petWalkTargetX = null;
+let petStrollTimer;
+let petActionTimer;
+let petTurnTimer;
+let petStepTimer;
+let petAgentState = 'idle';
+let petTargetProvider = null;
 let powerPaused = false;
 const pendingCompletions = new Set();
 const MAX_DELIVERED_COMPLETIONS = 500;
@@ -205,7 +246,8 @@ function preferencesPath() {
 function savePreferences() {
   try {
     const preferences = {
-      miniVisible, miniLanguage, miniCompact, christmasTheme, usageRefreshMinutes, notifications,
+      miniVisible, miniLanguage, miniCompact, christmasTheme, petMode, petAttached, petOffsetX, petCustomPos,
+      usageRefreshMinutes, notifications,
       pendingCompletions: [...pendingCompletions],
     };
     const file = preferencesPath();
@@ -250,7 +292,319 @@ function setChristmasTheme(theme) {
   christmasTheme = theme;
   savePreferences();
   miniWindow?.webContents.send('usage-mini:christmas-theme', theme);
+  sendPetState();
   renderTray();
+}
+
+function isChristmasActive(now = new Date()) {
+  return christmasTheme === 'on' || (christmasTheme === 'auto' && now.getMonth() === 11 && now.getDate() <= 25);
+}
+
+function stopPetWalk() {
+  clearTimeout(petTurnTimer);
+  petTurnTimer = undefined;
+  clearInterval(petStepTimer);
+  petStepTimer = undefined;
+  petWalking = false;
+  petWalkTargetX = null;
+  if (petAction === 'walk') petAction = 'idle';
+}
+
+function stopPetTimers() {
+  clearTimeout(petStrollTimer);
+  petStrollTimer = undefined;
+  clearTimeout(petActionTimer);
+  petActionTimer = undefined;
+  stopPetWalk();
+  petAction = 'idle';
+}
+
+function raisePetWindow() {
+  if (!petWindow || petWindow.isDestroyed() || !petWindow.isVisible()) return;
+  petWindow.setAlwaysOnTop(true, 'pop-up-menu');
+  petWindow.moveTop();
+}
+
+function clampPetBounds(x, y) {
+  const display = screen.getDisplayNearestPoint({ x: Math.round(x + PET_SIZE / 2), y: Math.round(y + PET_SIZE / 2) });
+  const area = display.workArea;
+  return {
+    x: Math.max(area.x, Math.min(Math.round(x), area.x + area.width - PET_SIZE)),
+    y: Math.max(area.y, Math.min(Math.round(y), area.y + area.height - PET_SIZE)),
+    area,
+  };
+}
+
+function petFootOverlap() {
+  return petMode === 'rabbit' ? 18 : 12;
+}
+
+function petAnchorBounds() {
+  if (petAttached && miniWindow && !miniWindow.isDestroyed() && miniWindow.isVisible()) {
+    const b = miniWindow.getBounds();
+    const minX = b.x + 8;
+    const maxX = Math.max(minX, b.x + b.width - PET_SIZE - 8);
+    const x = Math.max(minX, Math.min(b.x + petOffsetX, maxX));
+    const y = b.y - PET_SIZE + petFootOverlap();
+    const clamped = clampPetBounds(x, y);
+    return { x: clamped.x, y: clamped.y, minX, maxX };
+  }
+  if (!petAttached && petCustomPos && Number.isFinite(petCustomPos.x) && Number.isFinite(petCustomPos.y)) {
+    const clamped = clampPetBounds(petCustomPos.x, petCustomPos.y);
+    return {
+      x: clamped.x, y: clamped.y,
+      minX: Math.max(clamped.area.x, clamped.x - 80),
+      maxX: Math.min(clamped.area.x + clamped.area.width - PET_SIZE, clamped.x + 80),
+    };
+  }
+  const area = screen.getPrimaryDisplay().workArea;
+  const x = area.x + area.width - PET_SIZE - 28;
+  const y = area.y + area.height - PET_SIZE - 4;
+  return { x, y, minX: Math.max(area.x, x - 120), maxX: area.x + area.width - PET_SIZE - 8 };
+}
+
+function syncPetPosition() {
+  if (!petWindow || petWindow.isDestroyed() || petDragging) return;
+  const { x, y } = petAnchorBounds();
+  petWindow.setBounds({ x, y, width: PET_SIZE, height: PET_SIZE });
+  raisePetWindow();
+}
+
+function petBubbleFor(effectiveState, text) {
+  if (effectiveState === 'waiting' || effectiveState === 'done' || effectiveState === 'charging' || effectiveState === 'working') {
+    const provider = PROVIDERS.find(p => p.key === petTargetProvider);
+    const shortName = provider ? provider.name.split(' ')[0] : 'AI';
+    const formatter = text.petBubble?.[effectiveState];
+    return { bubble: formatter ? formatter(shortName) : '', bubbleTone: effectiveState };
+  }
+  if (effectiveState === 'sleep') return { bubble: 'zZz', bubbleTone: 'sleep' };
+  if (effectiveState === 'play') return { bubble: '♪', bubbleTone: '' };
+  if (effectiveState === 'groom') return { bubble: '✨', bubbleTone: '' };
+  if (effectiveState === 'look') return { bubble: '?', bubbleTone: '' };
+  return { bubble: '', bubbleTone: '' };
+}
+
+function sendPetState() {
+  if (!petWindow || petWindow.isDestroyed() || petMode === 'off') return;
+  const text = trayCopy[miniLanguage];
+  const petName = text.petModes[petMode] || text.pet;
+  const effectiveState = petAgentState !== 'idle' ? petAgentState : petAction;
+  const { bubble, bubbleTone } = petBubbleFor(effectiveState, text);
+  petWindow.webContents.send('usage-pet:state', {
+    kind: petMode,
+    state: effectiveState,
+    facing: petFacing,
+    paused: powerPaused,
+    bubble,
+    bubbleTone,
+    title: petTargetProvider
+      ? `${petName} · ${PROVIDERS.find(p => p.key === petTargetProvider)?.name ?? petTargetProvider}`
+      : petName,
+  });
+}
+
+function updatePetActivity(activityData) {
+  const activity = activityData || {};
+  const waiting = PROVIDERS.find(({ key }) => activity[key]?.state === 'waiting')?.key;
+  const charged = [...pendingQuotaResets.keys()].find(key => providerKeys.has(key));
+  const working = PROVIDERS.find(({ key }) => activity[key]?.state === 'working')?.key;
+  const done = PROVIDERS.find(({ key }) => pendingCompletions.has(key))?.key;
+  petTargetProvider = waiting ?? charged ?? working ?? done ?? null;
+  const nextAgentState = waiting ? 'waiting' : charged ? 'charging' : working ? 'working' : done ? 'done' : 'idle';
+  const wasBusy = petAgentState !== 'idle';
+  petAgentState = nextAgentState;
+  if (petAgentState !== 'idle' && petAction !== 'idle') {
+    clearTimeout(petActionTimer);
+    petActionTimer = undefined;
+    stopPetWalk();
+    petAction = 'idle';
+  }
+  sendPetState();
+  if (wasBusy && petAgentState === 'idle') schedulePetStroll();
+}
+
+function pickPetAction(canWalk) {
+  const weighted = PET_AUTONOMOUS_ACTIONS
+    .filter(item => (canWalk || item.action !== 'walk') && item.action !== petLastAction)
+    .map(item => {
+      let weight = item.weight;
+      if (petActivityStreak >= 3 && (item.action === 'sleep' || item.action === 'groom')) weight *= 2.1;
+      if (petActivityStreak === 0 && item.action === 'sleep') weight *= 0.45;
+      return { action: item.action, weight };
+    });
+  const candidates = weighted.length ? weighted : PET_AUTONOMOUS_ACTIONS.filter(item => canWalk || item.action !== 'walk');
+  const total = candidates.reduce((sum, item) => sum + item.weight, 0);
+  let r = Math.random() * total;
+  for (const item of candidates) {
+    r -= item.weight;
+    if (r <= 0) return item.action;
+  }
+  return candidates[0]?.action || 'look';
+}
+
+function schedulePetStroll() {
+  clearTimeout(petStrollTimer);
+  petStrollTimer = undefined;
+  if (stopping || powerPaused || petMode === 'off' || !petWindow || petWindow.isDestroyed() || !petWindow.isVisible()) return;
+  const delay = 4500 + Math.floor(Math.random() * 4000);
+  petStrollTimer = setTimeout(() => {
+    if (stopping || powerPaused || petDragging || petMode === 'off' || !petWindow || petWindow.isDestroyed() || !petWindow.isVisible()) return;
+    if (petAgentState !== 'idle') {
+      schedulePetStroll();
+      return;
+    }
+    const anchor = petAnchorBounds();
+    const span = anchor.maxX - anchor.minX;
+    const chosen = pickPetAction(span >= 28);
+    petLastAction = chosen;
+    petActivityStreak = (chosen === 'sleep' || chosen === 'groom') ? 0 : petActivityStreak + 1;
+
+    if (chosen !== 'walk') {
+      petAction = chosen;
+      sendPetState();
+      clearTimeout(petActionTimer);
+      const holdMs = chosen === 'sleep' ? 8500 + Math.floor(Math.random() * 5500) : 3900;
+      petActionTimer = setTimeout(() => {
+        petActionTimer = undefined;
+        if (petAction === chosen) petAction = 'idle';
+        sendPetState();
+        schedulePetStroll();
+      }, holdMs);
+      return;
+    }
+
+    const currentX = petWindow.getBounds().x;
+    const minStep = Math.min(36, Math.floor(span * 0.45));
+    const maxStep = Math.min(116, span);
+    const goRight = currentX - anchor.minX < minStep
+      ? true
+      : anchor.maxX - currentX < minStep
+        ? false
+        : Math.random() < 0.5;
+    const distance = Math.round(minStep + Math.random() * Math.max(1, maxStep - minStep));
+    const rawTarget = goRight ? currentX + distance : currentX - distance;
+    const targetX = Math.max(anchor.minX, Math.min(anchor.maxX, rawTarget));
+    if (Math.abs(targetX - currentX) < 12) {
+      petAction = 'look';
+      sendPetState();
+      clearTimeout(petActionTimer);
+      petActionTimer = setTimeout(() => {
+        petActionTimer = undefined;
+        petAction = 'idle';
+        sendPetState();
+        schedulePetStroll();
+      }, 3900);
+      return;
+    }
+
+    const nextFacing = targetX >= currentX ? 1 : -1;
+    const needsTurn = nextFacing !== petFacing;
+    petFacing = nextFacing;
+    petWalking = true;
+    petWalkTargetX = targetX;
+
+    const beginSteps = () => {
+      if (stopping || powerPaused || petDragging || petAgentState !== 'idle' || !petWindow || petWindow.isDestroyed()) {
+        stopPetWalk();
+        sendPetState();
+        schedulePetStroll();
+        return;
+      }
+      petAction = 'walk';
+      sendPetState();
+      clearInterval(petStepTimer);
+      petStepTimer = setInterval(() => {
+        if (stopping || powerPaused || petDragging || petAgentState !== 'idle' || !petWindow || petWindow.isDestroyed()) {
+          stopPetWalk();
+          sendPetState();
+          schedulePetStroll();
+          return;
+        }
+        const b = petWindow.getBounds();
+        const diff = petWalkTargetX - b.x;
+        if (Math.abs(diff) <= 2) {
+          const nextX = petWalkTargetX;
+          petWindow.setBounds({ x: nextX, y: b.y, width: PET_SIZE, height: PET_SIZE });
+          if (petAttached && miniWindow && !miniWindow.isDestroyed() && miniWindow.isVisible()) {
+            petOffsetX = nextX - miniWindow.getBounds().x;
+          } else if (!petAttached) {
+            petCustomPos = { x: nextX, y: b.y };
+          }
+          stopPetWalk();
+          sendPetState();
+          schedulePetStroll();
+          return;
+        }
+        const step = diff > 0 ? 2 : -2;
+        const nextX = b.x + step;
+        petWindow.setBounds({ x: nextX, y: b.y, width: PET_SIZE, height: PET_SIZE });
+        if (petAttached && miniWindow && !miniWindow.isDestroyed() && miniWindow.isVisible()) {
+          petOffsetX = nextX - miniWindow.getBounds().x;
+        }
+      }, 40);
+    };
+
+    if (needsTurn) {
+      // Turn smoothly first before starting forward steps
+      sendPetState();
+      clearTimeout(petTurnTimer);
+      petTurnTimer = setTimeout(() => {
+        petTurnTimer = undefined;
+        beginSteps();
+      }, 190);
+    } else {
+      beginSteps();
+    }
+  }, delay);
+}
+
+async function setPetMode(mode, save = true) {
+  if (!PET_MODES.includes(mode)) return;
+  petMode = mode;
+  if (save) savePreferences();
+  renderTray();
+  if (mode === 'off') {
+    stopPetTimers();
+    if (petWindow && !petWindow.isDestroyed()) petWindow.hide();
+    return;
+  }
+  try {
+    const base = await backend();
+    if (petMode === 'off' || stopping) return;
+    if (!petWindow || petWindow.isDestroyed()) {
+      const { x, y } = petAnchorBounds();
+      petWindow = new BrowserWindow({
+        x, y, width: PET_SIZE, height: PET_SIZE,
+        show: false, transparent: true, frame: false, hasShadow: false,
+        alwaysOnTop: true, skipTaskbar: true, resizable: false,
+        maximizable: false, minimizable: false, fullscreenable: false, focusable: false,
+        webPreferences: { preload: path.join(__dirname, 'pet-preload.js'), contextIsolation: true, sandbox: true },
+      });
+      petWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+      petWindow.webContents.on('will-navigate', event => event.preventDefault());
+      petWindow.webContents.on('did-finish-load', () => {
+        sendPetState();
+        schedulePetStroll();
+      });
+      petWindow.on('closed', () => {
+        stopPetTimers();
+        petWindow = undefined;
+      });
+    }
+    const url = `${base}/pet`;
+    if (petWindow.webContents.getURL().split('#', 1)[0] !== url) {
+      await petWindow.loadURL(`${url}#kind=${petMode}`);
+    }
+    if (petMode !== 'off' && !stopping) {
+      syncPetPosition();
+      petWindow.showInactive();
+      raisePetWindow();
+      sendPetState();
+      schedulePetStroll();
+    }
+  } catch (error) {
+    console.error('Desktop pet:', error.message);
+  }
 }
 
 function savePendingCompletions() {
@@ -341,6 +695,19 @@ async function setMiniVisible(visible, save = true) {
         if (updateProgress) miniWindow.webContents.send('usage-mini:update-progress', updateProgress);
         sendPendingCompletions();
       });
+      miniWindow.on('move', () => {
+        if (petAttached && petMode !== 'off') syncPetPosition();
+      });
+      miniWindow.on('focus', () => {
+        if (petMode !== 'off') raisePetWindow();
+      });
+      miniWindow.on('hide', () => {
+        if (petAttached && petMode !== 'off') syncPetPosition();
+      });
+      miniWindow.on('show', () => {
+        if (petAttached && petMode !== 'off') syncPetPosition();
+        else if (petMode !== 'off') raisePetWindow();
+      });
       miniWindow.on('close', event => {
         if (stopping) return;
         event.preventDefault();
@@ -405,6 +772,10 @@ function renderTray() {
       label: text.christmasModes[theme], type: 'radio', checked: theme === christmasTheme,
       click: () => setChristmasTheme(theme),
     })) },
+    { label: text.pet, submenu: PET_MODES.map(mode => ({
+      label: text.petModes[mode], type: 'radio', checked: mode === petMode,
+      click: () => void setPetMode(mode),
+    })) },
     { label: text.notifications, type: 'checkbox', checked: notifications, click: item => {
       notifications = item.checked;
       savePreferences();
@@ -451,6 +822,9 @@ function setPowerPaused(paused) {
   if (paused === powerPaused) return;
   powerPaused = paused;
   miniWindow?.webContents.send('usage-mini:power-paused', powerPaused);
+  if (powerPaused) stopPetTimers();
+  else schedulePetStroll();
+  sendPetState();
 }
 
 async function openManualUpdate(text, detail = text.updateUnsigned) {
@@ -691,6 +1065,12 @@ if (!app.requestSingleInstanceLock()) {
       miniVisible = preferences.miniVisible !== false;
       miniCompact = preferences.miniCompact === true;
       if (CHRISTMAS_THEMES.includes(preferences.christmasTheme)) christmasTheme = preferences.christmasTheme;
+      if (PET_MODES.includes(preferences.petMode)) petMode = preferences.petMode;
+      if (typeof preferences.petAttached === 'boolean') petAttached = preferences.petAttached;
+      if (Number.isFinite(preferences.petOffsetX)) petOffsetX = preferences.petOffsetX;
+      if (preferences.petCustomPos && Number.isFinite(preferences.petCustomPos.x) && Number.isFinite(preferences.petCustomPos.y)) {
+        petCustomPos = { x: preferences.petCustomPos.x, y: preferences.petCustomPos.y };
+      }
       notifications = preferences.notifications !== false;
       if (preferences.miniLanguage === 'ko' || preferences.miniLanguage === 'en') miniLanguage = preferences.miniLanguage;
       if (USAGE_REFRESH_OPTIONS.includes(preferences.usageRefreshMinutes)) {
@@ -715,7 +1095,54 @@ if (!app.requestSingleInstanceLock()) {
     });
     ipcMain.handle('usage-mini:activity', async event => {
       if (event.sender !== miniWindow?.webContents || !origin) return null;
-      return getJson(origin, '/api/activity', { headers: { 'X-Usage-Tray-Token': dashboardToken } });
+      const data = await getJson(origin, '/api/activity', { headers: { 'X-Usage-Tray-Token': dashboardToken } });
+      if (data?.activity) updatePetActivity(data.activity);
+      return data;
+    });
+    ipcMain.on('usage-pet:drag-start', event => {
+      if (event.sender !== petWindow?.webContents) return;
+      petDragging = true;
+      stopPetTimers();
+      sendPetState();
+    });
+    ipcMain.on('usage-pet:drag-move', (event, dx, dy) => {
+      if (event.sender !== petWindow?.webContents || !petWindow || petWindow.isDestroyed()) return;
+      if (!Number.isFinite(dx) || !Number.isFinite(dy)) return;
+      const b = petWindow.getBounds();
+      const clamped = clampPetBounds(b.x + dx, b.y + dy);
+      if (dx) petFacing = dx > 0 ? 1 : -1;
+      petWindow.setBounds({ x: clamped.x, y: clamped.y, width: PET_SIZE, height: PET_SIZE });
+      sendPetState();
+    });
+    ipcMain.on('usage-pet:drag-end', event => {
+      if (event.sender !== petWindow?.webContents || !petWindow || petWindow.isDestroyed()) return;
+      petDragging = false;
+      const b = petWindow.getBounds();
+      if (miniWindow && !miniWindow.isDestroyed() && miniWindow.isVisible()) {
+        const mb = miniWindow.getBounds();
+        const withinX = b.x + PET_SIZE >= mb.x - 16 && b.x <= mb.x + mb.width + 16;
+        const nearTop = Math.abs((b.y + PET_SIZE - petFootOverlap()) - mb.y) <= 48;
+        if (withinX && nearTop) {
+          petAttached = true;
+          petOffsetX = Math.max(8, Math.min(b.x - mb.x, mb.width - PET_SIZE - 8));
+          petCustomPos = null;
+          syncPetPosition();
+        } else {
+          petAttached = false;
+          petCustomPos = { x: b.x, y: b.y };
+        }
+      } else {
+        petAttached = false;
+        petCustomPos = { x: b.x, y: b.y };
+      }
+      savePreferences();
+      sendPetState();
+      schedulePetStroll();
+    });
+    ipcMain.on('usage-pet:activate', event => {
+      if (event.sender !== petWindow?.webContents) return;
+      if (petTargetProvider) void openDesktopAgent(petTargetProvider);
+      else void setMiniVisible(true);
     });
     ipcMain.on('usage-mini:reset-notice-dismissed', (event, noticeId) => {
       if (event.sender === miniWindow?.webContents && noticeId === resetNoticeId) pendingQuotaResets.clear();
@@ -751,6 +1178,7 @@ if (!app.requestSingleInstanceLock()) {
     });
     refresh();
     if (miniVisible) void setMiniVisible(true, false);
+    if (petMode !== 'off') void setPetMode(petMode, false);
     if (WINDOWS && updateReadyFile === path.join(app.getPath('userData'), 'updates', 'worker', 'app-ready')) {
       fs.writeFileSync(updateReadyFile, app.getVersion(), { encoding: 'ascii' });
     }
@@ -766,6 +1194,8 @@ if (!app.requestSingleInstanceLock()) {
     clearInterval(completionTimer);
     clearInterval(updateTimer);
     clearTimeout(initialUpdateTimer);
+    stopPetTimers();
+    if (petWindow && !petWindow.isDestroyed()) petWindow.destroy();
     const backendProcess = child;
     if (!backendProcess?.pid || backendProcess.exitCode !== null || backendProcess.signalCode !== null) return;
     event.preventDefault();

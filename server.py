@@ -43,6 +43,21 @@ STATIC = {
     "/mini.js": ("mini.js", "text/javascript; charset=utf-8"),
     "/mini-rabbit.js": ("mini-rabbit.js", "text/javascript; charset=utf-8"),
     "/mini-snow.js": ("mini-snow.js", "text/javascript; charset=utf-8"),
+    "/pet": ("pet.html", "text/html; charset=utf-8"),
+    "/pet.css": ("pet.css", "text/css; charset=utf-8"),
+    "/pet.js": ("pet.js", "text/javascript; charset=utf-8"),
+    "/pets/rabbit-idle.webp": ("pets/rabbit-idle.webp", "image/webp"),
+    "/pets/rabbit-walk.webp": ("pets/rabbit-walk.webp", "image/webp"),
+    "/pets/rabbit-look.webp": ("pets/rabbit-look.webp", "image/webp"),
+    "/pets/rabbit-groom.webp": ("pets/rabbit-groom.webp", "image/webp"),
+    "/pets/rabbit-play.webp": ("pets/rabbit-play.webp", "image/webp"),
+    "/pets/rabbit-sleep.webp": ("pets/rabbit-sleep.webp", "image/webp"),
+    "/pets/cat-idle.webp": ("pets/cat-idle.webp", "image/webp"),
+    "/pets/cat-walk.webp": ("pets/cat-walk.webp", "image/webp"),
+    "/pets/cat-look.webp": ("pets/cat-look.webp", "image/webp"),
+    "/pets/cat-groom.webp": ("pets/cat-groom.webp", "image/webp"),
+    "/pets/cat-play.webp": ("pets/cat-play.webp", "image/webp"),
+    "/pets/cat-sleep.webp": ("pets/cat-sleep.webp", "image/webp"),
     "/quota-resets.js": (TRAY_FILES / "quota-resets.js", "text/javascript; charset=utf-8"),
     "/mini-icon.png": (TRAY_FILES / "assets" / "app-icon.png", "image/png"),
 }
@@ -102,22 +117,61 @@ def windows(data):
     return [row for row in (quota_window("5시간", data.get("five")), quota_window("7일", data.get("week"))) if row]
 
 
+def windows_extra_cli_dirs(home=None, env=None):
+    base_home = Path.home() if home is None else Path(home)
+    source_env = os.environ if env is None else env
+    candidates = [
+        base_home / ".local" / "bin",
+        base_home / ".volta" / "bin",
+        base_home / ".bun" / "bin",
+        base_home / ".cargo" / "bin",
+        base_home / ".npm-global",
+    ]
+    appdata = source_env.get("APPDATA")
+    if appdata:
+        candidates.append(Path(appdata) / "npm")
+    local_appdata = source_env.get("LOCALAPPDATA")
+    if local_appdata:
+        candidates.extend([
+            Path(local_appdata) / "Programs" / "Antigravity" / "bin",
+            Path(local_appdata) / "Programs" / "claude",
+        ])
+    found = []
+    for folder in candidates:
+        try:
+            if folder.is_dir():
+                found.append(str(folder))
+        except OSError:
+            continue
+    return found
+
+
 def build_cli_env():
     env = dict(os.environ)
     if os.name != "nt":
         return env
     import winreg
-    paths = [INITIAL_PATH]
+    raw_paths = [INITIAL_PATH]
     for hive, name in (
         (winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
         (winreg.HKEY_CURRENT_USER, "Environment"),
     ):
         try:
             with winreg.OpenKey(hive, name) as environment:
-                paths.append(os.path.expandvars(winreg.QueryValueEx(environment, "Path")[0]))
+                raw_paths.append(os.path.expandvars(winreg.QueryValueEx(environment, "Path")[0]))
         except OSError:
             continue
-    env["PATH"] = os.pathsep.join(part for part in paths if part)
+    raw_paths.extend(windows_extra_cli_dirs(env=env))
+    seen = set()
+    merged = []
+    for chunk in raw_paths:
+        for entry in chunk.split(os.pathsep):
+            entry = entry.strip()
+            key = entry.casefold()
+            if entry and key not in seen:
+                seen.add(key)
+                merged.append(entry)
+    env["PATH"] = os.pathsep.join(merged)
     return env
 
 

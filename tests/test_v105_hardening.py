@@ -78,6 +78,13 @@ class ParserFixtureTests(unittest.TestCase):
         out, _ = proc.communicate(timeout=5)
         self.assertEqual(out.strip(), "ok")
 
+    def test_windows_extra_cli_dirs_includes_local_bin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            local_bin = Path(tmp) / ".local" / "bin"
+            local_bin.mkdir(parents=True)
+            dirs = server.windows_extra_cli_dirs(home=Path(tmp), env={})
+            self.assertIn(str(local_bin), dirs)
+
 
 class CompletionAndActivityTests(unittest.TestCase):
     def test_notified_fifo_cap_and_checkpoint_roundtrip(self):
@@ -172,6 +179,18 @@ class LocalhostSecurityTests(unittest.TestCase):
             "X-Usage-Tray-Token": "test-secret-token",
         }, body=bad_body)
         self.assertEqual(status, 400)
+
+    def test_pet_static_assets_served(self):
+        routes = [
+            "/pet", "/pet.css", "/pet.js",
+            *(f"/pets/{kind}-{action}.webp"
+              for kind in ("rabbit", "cat")
+              for action in ("idle", "walk", "look", "groom", "play", "sleep")),
+        ]
+        for route in routes:
+            status, body = self.request("GET", route)
+            self.assertEqual(status, 200, f"Failed route {route}")
+            self.assertGreater(len(body), 20)
 
 
 if __name__ == "__main__":

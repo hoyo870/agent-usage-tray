@@ -31,12 +31,24 @@ main[data-christmas="true"] {
 
 #christmas-snow {
   position: absolute;
-  z-index: -1;
+  z-index: 2;
   inset: 0;
   width: 100%;
   height: 100%;
   pointer-events: none;
   image-rendering: pixelated;
+}
+
+main[data-christmas="true"] header,
+main[data-christmas="true"] #agents {
+  position: relative;
+  z-index: 3;
+}
+
+main[data-christmas="true"] #next-charge {
+  position: relative;
+  z-index: 1;
+  background-color: #19232dc8;
 }
 
 main[data-christmas="true"] .agent-card {

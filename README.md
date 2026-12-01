@@ -6,7 +6,14 @@ Claude Code, Codex, Antigravity의 사용 한도와 작업 상태를 한 화면�
 
 ![픽셀 토끼 비서와 다음 충전을 표시하는 한국어 전체 보기 및 영어 간소화 보기](docs/widget-preview.png)
 
-예시 데이터로 렌더링한 화면입니다. [브라우저 대시보드 예시](docs/dashboard-preview.png)
+예시 데이터로 렌더링한 화면입니다.
+
+<details>
+<summary>브라우저 대시보드 예시 보기</summary>
+
+![브라우저 대시보드 예시](docs/dashboard-preview.png)
+
+</details>
 
 ![픽셀 로봇 토끼의 대기, 작업, 입력 요청, 완료, 충전 상태](docs/rabbit_state.gif)
 
