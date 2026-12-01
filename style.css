@@ -184,10 +184,22 @@ button, summary { -webkit-tap-highlight-color: transparent; }
 .status::before { width: 6px; height: 6px; border-radius: 50%; background: currentColor; content: ''; }
 .status[data-status='live'] { background: #e5f4ed; color: #246b50; }
 .status[data-status='saved'] { background: #f8efd9; color: #775412; }
-.status[data-status='unavailable'] { background: #f8eae7; color: #993c30; }
+.status[data-status='unavailable'],
+.status[data-status='auth'] { background: #f8eae7; color: #993c30; }
 
 .card-body { min-height: 110px; padding: 18px 22px 17px; }
 .card-empty { margin: 7px 0; font-size: .87rem; line-height: 1.65; color: var(--muted); }
+.card-auth {
+  margin: 0 0 16px;
+  padding: 10px 12px;
+  border: 1px solid #ecc6be;
+  border-radius: 9px;
+  background: #fdf3f1;
+  color: #8f3227;
+  font-size: .82rem;
+  font-weight: 600;
+  line-height: 1.5;
+}
 
 .agent-settings {
   display: grid;

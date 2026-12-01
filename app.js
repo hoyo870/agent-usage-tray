@@ -31,6 +31,14 @@ const text = {
     '이 도구의 CLI가 설치되면 새로고침으로 다시 확인할 수 있습니다.',
   unavailableHelp: english ? 'Could not read usage. Check the CLI connection and try again.' :
     '사용량을 가져오지 못했습니다. CLI 연결 상태를 확인하고 다시 시도해 주세요.',
+  authHelp: {
+    claude: english ? 'Claude Code is signed out. Run `claude auth login` in a terminal, then refresh.' :
+      'Claude Code 로그인이 풀려 있습니다. 터미널에서 `claude auth login` 실행 후 새로고침해 주세요.',
+    codex: english ? 'Codex is signed out. Run `codex login` in a terminal, then refresh.' :
+      'Codex 로그인이 풀려 있습니다. 터미널에서 `codex login` 실행 후 새로고침해 주세요.',
+    agy: english ? 'Antigravity is signed out. Sign in to Antigravity, then refresh.' :
+      'Antigravity 로그인이 풀려 있습니다. Antigravity에서 다시 로그인한 뒤 새로고침해 주세요.',
+  },
   byGroup: english ? 'Limits by model group' : '모델 묶음별 한도',
   byModel: english ? 'Limits by model' : '모델별 한도',
   pastReset: english ? 'Reset time passed' : '초기화 시각 지남',
@@ -47,8 +55,8 @@ const dateFormat = new Intl.DateTimeFormat(language, {
   month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short',
 });
 const numberFormat = new Intl.NumberFormat(language, { maximumFractionDigits: 1 });
-const statusNames = english ? { live: 'Live', saved: 'Saved', unavailable: 'Unavailable', missing: 'CLI not installed' } :
-  { live: '최신', saved: '저장값', unavailable: '조회 불가', missing: 'CLI 미설치' };
+const statusNames = english ? { live: 'Live', saved: 'Saved', unavailable: 'Unavailable', missing: 'CLI not installed', auth: 'Login required' } :
+  { live: '최신', saved: '저장값', unavailable: '조회 불가', missing: 'CLI 미설치', auth: '로그인 필요' };
 
 function textElement(tag, className, text) {
   const node = document.createElement(tag);
@@ -105,6 +113,10 @@ function render(snapshot) {
     if (data.status === 'unavailable') {
       body.append(textElement('p', 'card-empty', text.unavailableHelp));
       continue;
+    }
+
+    if (data.status === 'auth') {
+      body.append(textElement('p', 'card-auth', text.authHelp[provider] || text.unavailableHelp));
     }
 
     const quotas = document.createElement('div');

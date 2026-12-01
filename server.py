@@ -67,7 +67,21 @@ CLAUDE_ROW = re.compile(
     re.MULTILINE | re.IGNORECASE,
 )
 CLAUDE_MODEL = re.compile(r"^Current model: `([^`\r\n]+)`(?: \(effort: ([^()\r\n]+)\))?", re.MULTILINE)
+AUTH_ERROR_PATTERN = re.compile(
+    r"(not logged in|logged out|login required|sign in|please log in|authentication required|"
+    r"unauthenticated|unauthorized|\b401\b|auth[^\n]*expired|token[^\n]*expired|"
+    r"invalid[^\n]*token|no[^\n]*credentials|run [^\n]*login)",
+    re.IGNORECASE,
+)
 PROVIDER_ERRORS = (OSError, ValueError, subprocess.SubprocessError, KeyError, TypeError)
+
+
+class AuthRequiredError(ValueError):
+    pass
+
+
+def is_auth_error_text(text):
+    return bool(isinstance(text, str) and AUTH_ERROR_PATTERN.search(text))
 
 # Import the bundled quota readers without running their CLI.
 sys.dont_write_bytecode = True
@@ -200,10 +214,66 @@ def claude_report(slash, options=(), env=None):
     return payload["result"]
 
 
+def claude_auth_logged_in(env=None):
+    command = find_cli("claude", env=env)
+    if not command:
+        return None
+    try:
+        result = subprocess.run(
+            [command, "auth", "status"],
+            stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8",
+            errors="replace", timeout=10, env=env, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    output = (result.stdout or "") + "\n" + (result.stderr or "")
+    try:
+        payload = json.loads(result.stdout)
+        if isinstance(payload, dict):
+            if payload.get("loggedIn") is False or payload.get("authMethod") == "none":
+                return False
+            if payload.get("loggedIn") is True:
+                return True
+    except ValueError:
+        pass
+    if is_auth_error_text(output):
+        return False
+    return None
+
+
+def codex_auth_logged_in(env=None):
+    command = find_cli("codex", env=env)
+    if not command:
+        return None
+    cmd = [os.environ.get("COMSPEC", "cmd.exe"), "/d", "/c", command, "login", "status"] if (
+        os.name == "nt" and command.lower().endswith((".cmd", ".bat"))
+    ) else [command, "login", "status"]
+    try:
+        result = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8",
+            errors="replace", timeout=10, env=env, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    output = ((result.stdout or "") + "\n" + (result.stderr or "")).strip()
+    if is_auth_error_text(output) or (result.returncode != 0 and "logged in" not in output.lower()):
+        return False
+    if "logged in" in output.lower():
+        return True
+    return None
+
+
 def claude_live(env=None):
     main = {}
     by_model = []
-    for name, percent, reset in CLAUDE_ROW.findall(claude_report("/usage", env=env)):
+    try:
+        report = claude_report("/usage", env=env)
+    except PROVIDER_ERRORS as exc:
+        if claude_auth_logged_in(env=env) is False:
+            raise AuthRequiredError("Claude Code login required") from exc
+        raise
+    for name, percent, reset in CLAUDE_ROW.findall(report):
         row = {"usedPercent": min(float(percent), 100), "resetText": reset}
         if name.lower() == "current session":
             main["five"] = dict(row, label="5시간")
@@ -214,6 +284,8 @@ def claude_live(env=None):
             by_model.append({"name": label, "windows": [dict(row, label="7일")]})
     limits = [main[key] for key in ("five", "week") if key in main]
     if not (limits or by_model):
+        if is_auth_error_text(report) or claude_auth_logged_in(env=env) is False:
+            raise AuthRequiredError("Claude Code login required")
         raise ValueError("No Claude usage limits")
     return {"status": "live", "capturedAt": time.time(), "windows": limits, "groups": by_model,
             "source": "Claude Code /usage"}
@@ -305,9 +377,13 @@ def feed(key, env=None):
         raise FileNotFoundError("Workspace quota readers")
     if key == "codex":
         data = workspace_usage.collect_codex(env=env)
+        if data.get("error") and (is_auth_error_text(data["error"]) or codex_auth_logged_in(env=env) is False):
+            raise AuthRequiredError("Codex login required")
         return codex_card(data, live=not data.get("error"))
     data = workspace_usage.collect_antigravity(env=env, include_credits=False)
     if data.get("error"):
+        if is_auth_error_text(data["error"]):
+            raise AuthRequiredError("Antigravity login required")
         raise ValueError("No Agy usage report")
     return agy_card(data, live=True)
 
@@ -445,12 +521,18 @@ class UsageState:
                 selection_future = executor.submit(claude_selection, configured_settings()["claude"], env) if "claude" in installed else None
                 pending = {key: executor.submit(feed, key, env) for key in installed}
                 for key, result in pending.items():
+                    auth_required = False
                     try:
                         card = result.result()
+                    except AuthRequiredError:
+                        auth_required = True
+                        card = claude_saved(workspace_usage.collect_claude()) if key == "claude" and workspace_usage else None
                     except PROVIDER_ERRORS as exc:
                         print(f"{key}: {type(exc).__name__}", file=sys.stderr)
                         card = claude_saved(workspace_usage.collect_claude()) if key == "claude" and workspace_usage else None
-                    if has_usage(card) and card["status"] == "live":
+                    if auth_required:
+                        updated[key] = dict(newest(previous[key], card), status="auth")
+                    elif has_usage(card) and card["status"] == "live":
                         updated[key] = card
                     else:
                         updated[key] = newest(previous[key], card)

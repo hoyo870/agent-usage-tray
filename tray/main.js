@@ -41,7 +41,7 @@ const englishMinutes = value => `${value} ${value === 1 ? 'minute' : 'minutes'}`
 const trayCopy = {
   ko: {
     usage: '사용률 · 5시간 / 7일', tooltip: '에이전트 사용량 · 5시간 / 7일',
-    missing: 'CLI 미설치', unavailable: '설치됨 · 조회 불가', checking: '사용량 확인 중', disconnected: '조회 연결 끊김',
+    missing: 'CLI 미설치', unavailable: '설치됨 · 조회 불가', auth: '로그인 필요', checking: '사용량 확인 중', disconnected: '조회 연결 끊김',
     interval: minutes => `${minutes}분마다 사용량 확인`, checked: (time, minutes) => `최근 조회 ${time} · ${minutes}분마다`,
     refreshInterval: '한도 조회 간격', minutes: value => `${value}분`,
     refresh: '지금 새로고침', mini: '미니 위젯', dashboard: '대시보드 열기', notifications: '완료 알림',
@@ -71,7 +71,7 @@ const trayCopy = {
   },
   en: {
     usage: 'Usage · 5h / 7d', tooltip: 'Agent usage · 5h / 7d',
-    missing: 'CLI not installed', unavailable: 'Installed · usage unavailable', checking: 'Checking usage', disconnected: 'Connection lost',
+    missing: 'CLI not installed', unavailable: 'Installed · usage unavailable', auth: 'Login required', checking: 'Checking usage', disconnected: 'Connection lost',
     interval: minutes => `Checks usage every ${englishMinutes(minutes)}`,
     checked: (time, minutes) => `Last checked ${time} · every ${englishMinutes(minutes)}`,
     refreshInterval: 'Usage refresh interval', minutes: englishMinutes,
@@ -736,6 +736,7 @@ function renderTray() {
   const rows = PROVIDERS.map(({ key, name }) => {
     const status = usage?.providers?.[key]?.status;
     if (status === 'missing') return `${name}  ${text.missing}`;
+    if (status === 'auth') return `${name}  ${text.auth}`;
     if (status === 'unavailable') return `${name}  ${text.unavailable}`;
     const slots = quotaSlots(usage?.providers[key]?.windows);
     if (slots.some((row, index) => row && row.label !== ['5시간', '7일'][index])) {

@@ -192,6 +192,41 @@ class LocalhostSecurityTests(unittest.TestCase):
             self.assertEqual(status, 200, f"Failed route {route}")
             self.assertGreater(len(body), 20)
 
+    def test_auth_required_detection_for_all_providers(self):
+        self.assertTrue(server.is_auth_error_text("Error: 401 Unauthorized - not logged in"))
+        self.assertTrue(server.is_auth_error_text("Please run `codex login` to continue"))
+        self.assertFalse(server.is_auth_error_text("Temporary network timeout"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp) / "usage-cache.json"
+            state = server.UsageState(cache)
+            state.snapshot["providers"]["claude"] = {
+                "status": "saved",
+                "capturedAt": 1700000000,
+                "windows": [{"label": "5시간", "usedPercent": 20.0, "resetsAt": None, "resetText": ""}],
+                "groups": [],
+                "source": "Claude Code /usage",
+            }
+
+            orig_find = server.find_cli
+            orig_feed = server.feed
+            orig_sel = server.claude_selection
+            try:
+                server.find_cli = lambda key, env=None: f"/bin/{key}"
+                def fake_feed(key, env=None):
+                    raise server.AuthRequiredError(f"{key} login required")
+                server.feed = fake_feed
+                server.claude_selection = lambda cfg, env=None: None
+                snap = state.refresh()
+                for key in server.PROVIDERS:
+                    self.assertEqual(snap["providers"][key]["status"], "auth")
+                # Cached windows preserved for claude
+                self.assertEqual(len(snap["providers"]["claude"]["windows"]), 1)
+            finally:
+                server.find_cli = orig_find
+                server.feed = orig_feed
+                server.claude_selection = orig_sel
+
 
 if __name__ == "__main__":
     unittest.main()

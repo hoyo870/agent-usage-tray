@@ -9,8 +9,13 @@ const copy = {
     rabbit: '토끼 비서', nextCharge: '다음 충전', charged: '한도 충전 완료',
     compact: '간소화 보기', expanded: '전체 보기', checking: '작업 확인 중', reconnecting: '앱 연결 확인 중',
     active: count => count ? `활성 작업 ${count}개` : '활성 작업 없음',
-    states: { working: '작업 중', waiting: '입력 대기', done: '최근 완료', idle: '대기 중', missing: '미설치' },
+    states: { working: '작업 중', waiting: '입력 대기', done: '최근 완료', idle: '대기 중', missing: '미설치', auth: '로그인 필요' },
     missing: 'CLI를 찾지 못했습니다', untitled: '제목 없는 작업', empty: '최근 작업 없음',
+    authHelp: {
+      claude: '로그인 필요 · claude auth login',
+      codex: '로그인 필요 · codex login',
+      agy: '로그인 필요 · Antigravity 로그인',
+    },
     more: count => ` 외 ${count}개`,
     open: name => `${name} 열기`, pending: '확인할 완료 작업 있음',
     appMissing: '데스크톱 앱 없음', appBlocked: '앱 전환 실패', appRequested: '앱 열기 요청됨',
@@ -30,8 +35,13 @@ const copy = {
     rabbit: 'Rabbit assistant', nextCharge: 'Next recharge', charged: 'Limit recharged',
     compact: 'Compact view', expanded: 'Full view', checking: 'Checking tasks', reconnecting: 'Checking connection',
     active: count => count === 1 ? '1 active task' : count ? `${count} active tasks` : 'No active tasks',
-    states: { working: 'Working', waiting: 'Awaiting input', done: 'Done', idle: 'Idle', missing: 'Not installed' },
+    states: { working: 'Working', waiting: 'Awaiting input', done: 'Done', idle: 'Idle', missing: 'Not installed', auth: 'Login needed' },
     missing: 'CLI not found', untitled: 'Untitled task', empty: 'No recent tasks',
+    authHelp: {
+      claude: 'Login needed · claude auth login',
+      codex: 'Login needed · codex login',
+      agy: 'Login needed · sign in to Antigravity',
+    },
     more: count => ` +${count} more`,
     open: name => `Open ${name}`, pending: 'Completed task to review',
     appMissing: 'Desktop app missing', appBlocked: 'Could not switch', appRequested: 'App launch requested',
@@ -147,7 +157,7 @@ async function openAgent(key, card) {
 }
 
 function renderUsage(row, name, quota, text) {
-  const saved = quota?.status === 'saved';
+  const saved = quota?.status === 'saved' || quota?.status === 'auth';
   const slots = quotaSlots(quota?.windows);
   for (const reading of row.querySelectorAll('.usage-reading')) {
     const { period } = reading.dataset;
@@ -248,15 +258,18 @@ function render() {
     const task = snapshot.activity[key];
     const working = task.state === 'working' || task.state === 'waiting';
     if (working) active += task.others + 1;
-    const state = task.state === 'idle' && quota.status === 'missing' ? 'missing' : task.state;
+    const state = quota.status === 'auth' ? 'auth'
+      : task.state === 'idle' && quota.status === 'missing' ? 'missing'
+        : task.state;
     const pill = row.querySelector('.state');
     row.dataset.activity = state;
     pill.dataset.activity = state;
     pill.textContent = text.states[state];
     pill.title = pill.textContent;
     const more = task.others ? text.more(task.others) : '';
-    const taskTitle = task.title ? `${task.title}${more}` :
-      state === 'missing' ? text.missing : working ? text.untitled : text.empty;
+    const taskTitle = state === 'auth' ? text.authHelp[key]
+      : task.title ? `${task.title}${more}` :
+        state === 'missing' ? text.missing : working ? text.untitled : text.empty;
     renderTaskTitle(title, taskTitle);
   }
   main.dataset.active = Boolean(active);

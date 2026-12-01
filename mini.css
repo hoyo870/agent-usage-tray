@@ -358,11 +358,22 @@ li[data-pending="true"] .state::before {
   color: #bdceed;
 }
 
+.state[data-activity="auth"] {
+  background: #4b262c;
+  color: #f6a9ac;
+}
+
 .work {
   grid-area: work;
   font-size: 14px;
   font-weight: 550;
   line-height: 19px;
+}
+
+li[data-activity="auth"] .work {
+  color: #f4b7b9;
+  font-size: 12.5px;
+  font-weight: 500;
 }
 
 li:is([data-activity="idle"], [data-activity="missing"]) .work {

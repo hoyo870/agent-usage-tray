@@ -270,7 +270,10 @@ def agy_command(slash, timeout=60, env=None):
     run_env = dict(base_env, AGY_CLI_DISABLE_AUTO_UPDATE="true") if os.name == "nt" else (dict(base_env) if env is not None else None)
     r = subprocess.run([executable, "--disable-slash-commands=false", "-p", slash, "--output-format", "json"],
                        stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8",
-                       errors="replace", timeout=timeout, creationflags=NO_CONSOLE, env=run_env, check=True)
+                       errors="replace", timeout=timeout, creationflags=NO_CONSOLE, env=run_env)
+    if r.returncode != 0:
+        detail = (r.stderr or r.stdout or "").strip()[:300]
+        raise RuntimeError(f"exit {r.returncode}: {detail}")
     return json.loads(r.stdout)
 
 
