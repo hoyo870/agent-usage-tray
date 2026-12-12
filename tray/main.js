@@ -25,6 +25,7 @@ const COMPLETION_INTERVAL = 5000;
 const UPDATE_CHECK_INTERVAL = 60 * 60_000;
 const MINI_WIDTH = 270;
 const MINI_HEIGHT = { full: 388, compact: 230 };
+const MINI_SNAP_DISTANCE = 20;
 const MAC = process.platform === 'darwin';
 const WINDOWS = process.platform === 'win32';
 const PROVIDERS = [
@@ -134,6 +135,9 @@ let miniWindow;
 let miniVisible = true;
 let miniLanguage;
 let miniCompact = false;
+let miniPos = null;
+let miniSnapping = false;
+let miniMoveTimer;
 let christmasTheme = 'auto';
 let petMode = 'rabbit';
 let petWindow;
@@ -246,7 +250,7 @@ function preferencesPath() {
 function savePreferences() {
   try {
     const preferences = {
-      miniVisible, miniLanguage, miniCompact, christmasTheme, petMode, petAttached, petOffsetX, petCustomPos,
+      miniVisible, miniLanguage, miniCompact, miniPos, christmasTheme, petMode, petAttached, petOffsetX, petCustomPos,
       usageRefreshMinutes, notifications,
       pendingCompletions: [...pendingCompletions],
     };
@@ -640,13 +644,65 @@ function miniHeight() {
   return miniCompact ? MINI_HEIGHT.compact : MINI_HEIGHT.full;
 }
 
+function snapMiniBounds(bounds, area) {
+  const minX = area.x;
+  const maxX = Math.max(minX, area.x + area.width - bounds.width);
+  const minY = area.y;
+  const maxY = Math.max(minY, area.y + area.height - bounds.height);
+
+  let x = bounds.x;
+  let y = bounds.y;
+
+  if (Math.abs(x - minX) <= MINI_SNAP_DISTANCE) x = minX;
+  else if (Math.abs(maxX - x) <= MINI_SNAP_DISTANCE) x = maxX;
+  else x = Math.max(minX, Math.min(x, maxX));
+
+  if (Math.abs(y - minY) <= MINI_SNAP_DISTANCE) y = minY;
+  else if (Math.abs(maxY - y) <= MINI_SNAP_DISTANCE) y = maxY;
+  else y = Math.max(minY, Math.min(y, maxY));
+
+  return { x: Math.round(x), y: Math.round(y), width: bounds.width, height: bounds.height };
+}
+
+function snapMiniWindow() {
+  clearTimeout(miniMoveTimer);
+  miniMoveTimer = undefined;
+  if (!miniWindow || miniWindow.isDestroyed() || miniSnapping) return;
+  const current = miniWindow.getBounds();
+  const area = screen.getDisplayMatching(current).workArea;
+  const snapped = snapMiniBounds(current, area);
+  const changed = snapped.x !== current.x || snapped.y !== current.y;
+  if (changed) {
+    miniSnapping = true;
+    try {
+      miniWindow.setBounds(snapped);
+    } finally {
+      miniSnapping = false;
+    }
+  }
+  const posChanged = !miniPos || miniPos.x !== snapped.x || miniPos.y !== snapped.y;
+  miniPos = { x: snapped.x, y: snapped.y };
+  if (petAttached && petMode !== 'off') syncPetPosition();
+  if (posChanged) savePreferences();
+}
+
 function resizeMini() {
   const bounds = miniWindow.getBounds();
   const height = miniHeight();
   if (height === bounds.height) return;
   const area = screen.getDisplayMatching(bounds).workArea;
-  const y = Math.max(area.y, Math.min(bounds.y, area.y + area.height - height));
-  miniWindow.setBounds({ ...bounds, height, y });
+  const bottomAnchored = Math.abs((bounds.y + bounds.height) - (area.y + area.height)) <= 4;
+  const rawY = bottomAnchored ? area.y + area.height - height : bounds.y;
+  const y = Math.max(area.y, Math.min(rawY, area.y + area.height - height));
+  miniSnapping = true;
+  try {
+    miniWindow.setBounds({ ...bounds, height, y });
+  } finally {
+    miniSnapping = false;
+  }
+  miniPos = { x: bounds.x, y };
+  if (petAttached && petMode !== 'off') syncPetPosition();
+  savePreferences();
 }
 
 function loginOptions() {
@@ -677,11 +733,17 @@ async function setMiniVisible(visible, save = true) {
     const base = await backend();
     if (!miniVisible || stopping) return;
     if (!miniWindow) {
-      const { x, y, width, height } = screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea;
       const mini = { width: MINI_WIDTH, height: miniHeight() };
-      const bounds = { ...mini,
-        x: Math.max(x, x + width - mini.width - 18),
-        y: Math.max(y, y + height - mini.height - 18) };
+      let bounds;
+      if (miniPos && Number.isFinite(miniPos.x) && Number.isFinite(miniPos.y)) {
+        const raw = { ...mini, x: miniPos.x, y: miniPos.y };
+        bounds = snapMiniBounds(raw, screen.getDisplayMatching(raw).workArea);
+      } else {
+        const { x, y, width, height } = screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea;
+        bounds = { ...mini,
+          x: Math.max(x, x + width - mini.width - 18),
+          y: Math.max(y, y + height - mini.height - 18) };
+      }
       miniWindow = new BrowserWindow({ ...bounds, show: false, skipTaskbar: true, frame: false,
         hasShadow: true, backgroundColor: '#141a22', alwaysOnTop: true, resizable: false,
         maximizable: false, fullscreenable: false,
@@ -697,6 +759,9 @@ async function setMiniVisible(visible, save = true) {
       });
       miniWindow.on('move', () => {
         if (petAttached && petMode !== 'off') syncPetPosition();
+      });
+      miniWindow.on('moved', () => {
+        if (!miniSnapping) snapMiniWindow();
       });
       miniWindow.on('focus', () => {
         if (petMode !== 'off') raisePetWindow();
@@ -1065,6 +1130,9 @@ if (!app.requestSingleInstanceLock()) {
       const preferences = JSON.parse(fs.readFileSync(preferencesPath(), 'utf8'));
       miniVisible = preferences.miniVisible !== false;
       miniCompact = preferences.miniCompact === true;
+      if (preferences.miniPos && Number.isFinite(preferences.miniPos.x) && Number.isFinite(preferences.miniPos.y)) {
+        miniPos = { x: preferences.miniPos.x, y: preferences.miniPos.y };
+      }
       if (CHRISTMAS_THEMES.includes(preferences.christmasTheme)) christmasTheme = preferences.christmasTheme;
       if (PET_MODES.includes(preferences.petMode)) petMode = preferences.petMode;
       if (typeof preferences.petAttached === 'boolean') petAttached = preferences.petAttached;
@@ -1195,6 +1263,7 @@ if (!app.requestSingleInstanceLock()) {
     clearInterval(completionTimer);
     clearInterval(updateTimer);
     clearTimeout(initialUpdateTimer);
+    clearTimeout(miniMoveTimer);
     stopPetTimers();
     if (petWindow && !petWindow.isDestroyed()) petWindow.destroy();
     const backendProcess = child;
