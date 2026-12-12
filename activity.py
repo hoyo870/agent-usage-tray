@@ -119,6 +119,27 @@ def session_activity(path, provider, titles):
     return {"state": state, "title": title or prompt or folder_label, "at": changed}
 
 
+def agy_title(row):
+    title = line_title(row.get("title"))
+    if title:
+        return title
+    raw_uris = row.get("workspace_uris")
+    if isinstance(raw_uris, str) and raw_uris:
+        try:
+            uris = json.loads(raw_uris)
+        except ValueError:
+            uris = []
+        if isinstance(uris, list):
+            for uri in uris:
+                if not isinstance(uri, str) or not uri:
+                    continue
+                cleaned = uri.rstrip("/\\")
+                name = cleaned.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+                if name and not name.lower().startswith("ask-gemini-") and "/temp/" not in cleaned.lower():
+                    return line_title(name)
+    return "Antigravity CLI" if row.get("source_dir") == "antigravity-cli" else ""
+
+
 def read_agy(databases, cutoff):
     result = {}
     running = None
@@ -136,12 +157,12 @@ def read_agy(databases, cutoff):
             starts = running.get(kind)
             if starts is None:
                 live = False
-            elif not any(start <= modified for start in starts):
+            elif not any(start <= modified + 5 for start in starts):
                 continue
         session = row["conversation_id"]
         previous = result.get(session)
         if previous is None or (modified, live) > (previous["at"], previous["live"]):
-            result[session] = {"state": state, "title": line_title(row["title"]), "at": modified, "live": live}
+            result[session] = {"state": state, "title": agy_title(row), "at": modified, "live": live}
     return list(result.values())
 
 

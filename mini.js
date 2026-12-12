@@ -269,7 +269,7 @@ function render() {
     const more = task.others ? text.more(task.others) : '';
     const taskTitle = state === 'auth' ? text.authHelp[key]
       : task.title ? `${task.title}${more}` :
-        state === 'missing' ? text.missing : working ? text.untitled : text.empty;
+        state === 'missing' ? text.missing : (working || state === 'done') ? text.untitled : text.empty;
     renderTaskTitle(title, taskTitle);
   }
   main.dataset.active = Boolean(active);

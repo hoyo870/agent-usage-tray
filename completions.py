@@ -44,11 +44,13 @@ def agy_sessions(databases, cutoff):
         if not path.is_file():
             continue
         try:
-            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.25)) as db:
+            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1.0)) as db:
                 db.row_factory = sqlite3.Row
-                rows = db.execute("""
+                columns = {row[1] for row in db.execute("PRAGMA table_info(conversation_summaries)").fetchall()}
+                extra = ", workspace_uris" if "workspace_uris" in columns else ""
+                rows = db.execute(f"""
                     SELECT conversation_id, title, status, not_fully_idle, killed, last_modified_time,
-                           last_user_input_time, step_count, last_user_input_step_index
+                           last_user_input_time, step_count, last_user_input_step_index{extra}
                     FROM conversation_summaries
                     WHERE last_user_input_time IS NOT NULL
                       AND COALESCE(nesting_depth, 0) = 0

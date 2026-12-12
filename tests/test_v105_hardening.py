@@ -227,6 +227,19 @@ class LocalhostSecurityTests(unittest.TestCase):
                 server.feed = orig_feed
                 server.claude_selection = orig_sel
 
+    def test_agy_cli_empty_title_falls_back_to_workspace_or_cli_label(self):
+        row = {
+            "title": "",
+            "workspace_uris": json.dumps([
+                "file:///C:/Users/example/AppData/Local/Temp/ask-gemini-1234",
+                "file:///C:/Users/example/Projects/MyWorld",
+            ]),
+            "source_dir": "antigravity-cli",
+        }
+        self.assertEqual(activity.agy_title(row), "MyWorld")
+        self.assertEqual(activity.agy_title({"title": "", "workspace_uris": "[]", "source_dir": "antigravity-cli"}), "Antigravity CLI")
+        self.assertEqual(activity.agy_title({"title": "Explicit Title", "source_dir": "antigravity-cli"}), "Explicit Title")
+
 
 if __name__ == "__main__":
     unittest.main()
