@@ -85,6 +85,51 @@ class ParserFixtureTests(unittest.TestCase):
             dirs = server.windows_extra_cli_dirs(home=Path(tmp), env={})
             self.assertIn(str(local_bin), dirs)
 
+    def test_claude_usage_with_elapsed_window_segment(self):
+        sample = (
+            "Current session: 62% used · 4h of 5h · resets Dec 31, 4:50pm (Asia/Seoul)\n"
+            "Current week (all models): 53% used · day 2 of 7 · resets Jan 5, 2027, 8pm (Asia/Seoul)\n"
+            "Current week (Fable): 0% used · resets Jan 5, 2027, 8pm (Asia/Seoul)\n"
+        )
+        rows = server.CLAUDE_ROW.findall(sample)
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(rows[0], ("Current session", "62", "Dec 31, 4:50pm (Asia/Seoul)"))
+        self.assertEqual(rows[1], ("Current week (all models)", "53", "Jan 5, 2027, 8pm (Asia/Seoul)"))
+        self.assertEqual(rows[2], ("Current week (Fable)", "0", "Jan 5, 2027, 8pm (Asia/Seoul)"))
+
+    def test_agy_collect_handles_missing_reset_time(self):
+        orig_agy_cmd = server.workspace_usage.agy_command
+        try:
+            server.workspace_usage.agy_command = lambda slash, env=None: {
+                "command": {
+                    "data": {
+                        "groups": [
+                            {
+                                "name": "Gemini Models",
+                                "buckets": [
+                                    {"window": "5h", "remaining_fraction": 0.46, "reset_time": "2026-12-31T06:52:39Z"},
+                                    {"window": "weekly", "remaining_fraction": 0.62, "reset_time": "2027-01-04T05:00:59Z"},
+                                ],
+                            },
+                            {
+                                "name": "Claude and GPT models",
+                                "buckets": [
+                                    {"window": "5h", "remaining_fraction": 1},
+                                    {"window": "weekly", "remaining_fraction": 1},
+                                ],
+                            },
+                        ]
+                    }
+                }
+            }
+            data = server.workspace_usage.collect_antigravity(include_credits=False)
+            self.assertIsNone(data["error"])
+            self.assertEqual(len(data["groups"]), 2)
+            self.assertEqual(data["groups"][1]["five"]["usedPercent"], 0.0)
+            self.assertIsNone(data["groups"][1]["five"]["resetsAt"])
+        finally:
+            server.workspace_usage.agy_command = orig_agy_cmd
+
 
 class CompletionAndActivityTests(unittest.TestCase):
     def test_notified_fifo_cap_and_checkpoint_roundtrip(self):

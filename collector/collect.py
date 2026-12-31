@@ -286,7 +286,8 @@ def collect_antigravity(env=None, include_credits=False):
         for g in data.get("groups", []):
             row = {"name": g["name"], "label": AGY_GROUPS.get(g["name"], g["name"]), "five": None, "week": None}
             for b in g.get("buckets", []):
-                w = window(round((1 - float(b["remaining_fraction"])) * 100, 1), 300 if b["window"] == "5h" else 10080, iso_epoch(b["reset_time"]))
+                reset_at = iso_epoch(b["reset_time"]) if b.get("reset_time") else None
+                w = window(round((1 - float(b["remaining_fraction"])) * 100, 1), 300 if b["window"] == "5h" else 10080, reset_at)
                 row["five" if b["window"] == "5h" else "week"] = w
             out["groups"].append(row)
         gem = next((g for g in out["groups"] if g["name"] == "Gemini Models"), None)

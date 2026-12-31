@@ -63,7 +63,7 @@ STATIC = {
 }
 CLAUDE_ROW = re.compile(
     r"^(Current session|Current week(?: \([^\r\n]+\))?):\s*"
-    r"(\d+(?:\.\d+)?)% used(?:\s+[·•]\s+resets\s+(.+))?$",
+    r"(\d+(?:\.\d+)?)% used(?:[^\r\n]*?[·•]\s+resets\s+(.+?))?\s*$",
     re.MULTILINE | re.IGNORECASE,
 )
 CLAUDE_MODEL = re.compile(r"^Current model: `([^`\r\n]+)`(?: \(effort: ([^()\r\n]+)\))?", re.MULTILINE)
@@ -206,7 +206,7 @@ def claude_report(slash, options=(), env=None):
         [command, "--safe-mode", "--no-session-persistence", "--max-budget-usd", "0.000001",
          *options, "-p", slash, "--output-format", "json"],
         stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8",
-        errors="replace", timeout=25, env=env, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=True,
+        errors="replace", timeout=45, env=env, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=True,
     )
     payload = json.loads(result.stdout)
     if payload.get("is_error") or payload.get("num_turns") != 0 or payload.get("duration_api_ms") != 0:
